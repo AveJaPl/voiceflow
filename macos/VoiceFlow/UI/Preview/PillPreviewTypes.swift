@@ -18,6 +18,10 @@ enum PillPhase: Equatable {
     /// kopiowania. Zostaje na ekranie kilka sekund, nie znika od razu jak
     /// wcześniejsze stany.
     case result
+    /// Tekst wklejony — krótki znak „Wklejono”, potem pill znika.
+    case inserted
+    /// Karta rozmowy z asystentem.
+    case assistant
     case error(reason: String)
 }
 

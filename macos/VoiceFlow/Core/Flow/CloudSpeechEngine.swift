@@ -1,0 +1,286 @@
+import AVFoundation
+import AppKit
+
+/// Silnik trybu „Flow”: OpenAI `gpt-transcribe` w chmurze, z lokalnym
+/// whisperem jako zabezpieczeniem.
+///
+/// Szybkość bierze się z cięcia w pauzach: gdy od ostatniego cięcia nazbiera
+/// się `chunkMinSeconds` audio, w najcichszym miejscu ostatnich sekund
+/// odcinamy kawałek i wysyłamy go od razu, w trakcie mówienia. Po puszczeniu
+/// klawisza zostaje do policzenia tylko ogon, więc czas oczekiwania nie rośnie
+/// z długością dyktowania (zmierzone: 25 s audio = 0,9–2,6 s w jednym żądaniu).
+///
+/// Bez podglądu na żywo: tekst trafia do aplikacji raz, w całości, po
+/// wygładzeniu. Tak samo działa Wispr Flow, a uniknięcie przepisywania pola w
+/// trakcie mówienia usuwa całą klasę błędów wklejania w Electronie.
+final class CloudSpeechEngine: SpeechEngine {
+    private let queue = DispatchQueue(label: "pl.programo.voiceflow.cloud-asr", qos: .userInteractive)
+    private let defaults: UserDefaults
+    private let transcriber: OpenAITranscriber
+    private let polisher: TextPolisher
+    /// Lokalny whisper na wypadek braku sieci/klucza. Ładuje model leniwie,
+    /// przy pierwszej awarii, i sam go zwalnia po bezczynności.
+    let fallback: WhisperSpeechEngine
+
+    private var continuation: AsyncStream<TranscriptUpdate>.Continuation?
+    let updates: AsyncStream<TranscriptUpdate>
+
+    private let targetFormat = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 16_000, channels: 1, interleaved: false)!
+    private var converter: AVAudioConverter?
+    private var converterSourceFormat: AVAudioFormat?
+
+    // Stan wypowiedzi — WYŁĄCZNIE na `queue`.
+    private var isFeeding = false
+    private var samples: [Float] = []
+    private var generation = 0
+    private var cutSampleCount = 0
+    private var chunkTasks: [Task<Piece, Never>] = []
+    private var contextPrompt = ""
+    private var appName = ""
+
+    /// Kawałek dyktowania: surowy tekst z ASR i (jeśli się udało) wygładzony.
+    struct Piece {
+        var raw: String
+        var polished: String?
+        var final: String { polished ?? TranscriptCleanup.basic(raw) }
+    }
+
+    /// Surowy tekst ostatniej wypowiedzi — do historii („co naprawdę padło”).
+    /// Czytany przez `SessionController` po `endUtterance`.
+    private(set) var lastRawText = ""
+    /// Czy CAŁY wynik przeszedł przez wygładzanie. `SessionController` nie
+    /// wygładza wtedy drugi raz.
+    private(set) var lastWasPolished = false
+
+    static let sampleRate = 16_000
+    static let maxSeconds = 600
+    /// Kawałek wysyłamy dopiero po tylu sekundach — krótsze fragmenty tracą
+    /// kontekst zdania i gorzej stawiają przecinki.
+    static let chunkMinSeconds = 14
+    /// Cięcia szukamy w ostatnich sekundach przed bieżącym końcem.
+    static let cutSearchSeconds = 5
+    /// Najcichsze 200 ms musi być naprawdę ciche (pauza), inaczej czekamy dalej,
+    /// aż do twardego limitu, żeby nie przeciąć słowa.
+    static let pauseRMS: Float = 0.012
+    static let hardChunkSeconds = 28
+
+    init(defaults: UserDefaults = .standard, transcriber: OpenAITranscriber = OpenAITranscriber(),
+         polisher: TextPolisher = TextPolisher()) {
+        self.defaults = defaults
+        self.transcriber = transcriber
+        self.polisher = polisher
+        self.fallback = WhisperSpeechEngine(language: "pl", defaults: defaults)
+        var cont: AsyncStream<TranscriptUpdate>.Continuation!
+        self.updates = AsyncStream { c in cont = c }
+        self.continuation = cont
+    }
+
+    func prewarm() async throws {
+        // Nic do ładowania. Bez klucza nie rzucamy: pierwsze dyktowanie pójdzie
+        // lokalnie, a log powie dlaczego.
+        if !APIKeys.shared.hasKey(.openAI) {
+            DebugLog.write("CloudASR", "brak klucza OpenAI — dyktowanie pójdzie lokalnym whisperem")
+        }
+    }
+
+    func beginUtterance() {
+        // Kontekst dla modelu: w jakiej aplikacji piszemy. Czytane na głównym
+        // wątku (stąd woła SessionController), zanim cokolwiek trafi na kolejkę.
+        let appName = NSWorkspace.shared.frontmostApplication?.localizedName ?? ""
+        let prompt = appName.isEmpty ? "Dyktowanie." : "Dyktowanie w aplikacji \(appName)."
+        queue.async { [weak self] in
+            guard let self else { return }
+            generation &+= 1
+            samples.removeAll(keepingCapacity: true)
+            cutSampleCount = 0
+            chunkTasks.removeAll()
+            contextPrompt = prompt
+            self.appName = appName
+            isFeeding = true
+        }
+    }
+
+    func feed(_ buffer: AVAudioPCMBuffer) {
+        queue.async { [weak self] in
+            guard let self, isFeeding, let mono = resample(buffer) else { return }
+            guard samples.count < Self.maxSeconds * Self.sampleRate else { return }
+            samples.append(contentsOf: mono)
+            cutChunkIfReady()
+        }
+    }
+
+    func endUtterance() async -> String? {
+        let (pieces, tail, myGeneration): ([Task<Piece, Never>], [Float], Int) = queue.sync {
+            isFeeding = false
+            let tail = Array(samples[min(cutSampleCount, samples.count)...])
+            return (chunkTasks, tail, generation)
+        }
+        let started = Date()
+        var results: [Piece] = []
+        for task in pieces { results.append(await task.value) }
+        if Self.hasSpeech(tail) {
+            results.append(await processPiece(tail, previous: results.last))
+        }
+        guard queue.sync(execute: { generation == myGeneration }) else { return nil }
+        let nonEmpty = results.filter { !$0.raw.isEmpty }
+        lastRawText = nonEmpty.map(\.raw).joined(separator: " ")
+        lastWasPolished = !nonEmpty.isEmpty && nonEmpty.allSatisfy { $0.polished != nil }
+        let text = Self.join(nonEmpty.map(\.final))
+        DebugLog.write("CloudASR", String(format: "domknięte po puszczeniu: %.2f s (kawałków w tle: %d, ogon %.1f s, wygładzone: %@)",
+                                          Date().timeIntervalSince(started), pieces.count,
+                                          Double(tail.count) / Double(Self.sampleRate), lastWasPolished ? "tak" : "nie"))
+        return text.isEmpty ? nil : text
+    }
+
+    /// Kawałki sklejamy spacją, chyba że wygładzanie zakończyło poprzedni
+    /// akapitem albo listą — wtedy nową linią.
+    static func join(_ parts: [String]) -> String {
+        var result = ""
+        for part in parts where !part.isEmpty {
+            if result.isEmpty { result = part; continue }
+            result += (result.hasSuffix("\n") || part.hasPrefix("- ")) ? "\n" + part : " " + part
+        }
+        return result
+    }
+
+    func cancelUtterance() {
+        queue.async { [weak self] in
+            guard let self else { return }
+            isFeeding = false
+            generation &+= 1
+            samples.removeAll(keepingCapacity: true)
+            chunkTasks.forEach { $0.cancel() }
+            chunkTasks.removeAll()
+            cutSampleCount = 0
+        }
+    }
+
+    // MARK: - Kawałki (WYŁĄCZNIE na `queue`)
+
+    private func cutChunkIfReady() {
+        let pending = samples.count - cutSampleCount
+        guard pending >= Self.chunkMinSeconds * Self.sampleRate else { return }
+        let searchStart = max(cutSampleCount, samples.count - Self.cutSearchSeconds * Self.sampleRate)
+        let (cut, quietRMS) = Self.quietestPoint(in: samples, from: searchStart, to: samples.count)
+        let forced = pending >= Self.hardChunkSeconds * Self.sampleRate
+        guard quietRMS < Self.pauseRMS || forced else { return }
+        let piece = Array(samples[cutSampleCount..<cut])
+        cutSampleCount = cut
+        guard Self.hasSpeech(piece) else { return }
+        let previousTask = chunkTasks.last
+        let task = Task<Piece, Never> { [weak self] in
+            guard let self else { return Piece(raw: "") }
+            // Kontekst zszywający: poprzedni kawałek, jeśli już jest. Nie czekamy
+            // na niego dłużej niż chwilę — równoległość jest ważniejsza.
+            var previous: Piece?
+            if let previousTask {
+                previous = await withTaskGroup(of: Piece?.self) { group in
+                    group.addTask { await previousTask.value }
+                    group.addTask { try? await Task.sleep(nanoseconds: 300_000_000); return nil }
+                    let first = await group.next() ?? nil
+                    group.cancelAll()
+                    return first
+                }
+            }
+            return await processPiece(piece, previous: previous)
+        }
+        chunkTasks.append(task)
+        DebugLog.write("CloudASR", String(format: "kawałek %.1f s wysłany w tle (cisza %.4f%@)",
+                                          Double(piece.count) / Double(Self.sampleRate), quietRMS, forced ? ", wymuszony" : ""))
+    }
+
+    /// Transkrypcja i od razu wygładzenie jednego kawałka.
+    private func processPiece(_ piece: [Float], previous: Piece?) async -> Piece {
+        let (prompt, app) = queue.sync { (contextPrompt, appName) }
+        let raw = await transcribePiece(piece, prompt: prompt, previous: previous?.raw ?? "")
+        guard !raw.isEmpty else { return Piece(raw: "") }
+        guard FlowSettings.polishEnabled else { return Piece(raw: raw) }
+        let vocabulary = (defaults.stringArray(forKey: SettingsKeys.customVocabulary) ?? []) + Self.builtInKeywords
+        let preceding = previous.map { String($0.final.suffix(300)) } ?? ""
+        let polished = await polisher.polish(raw, context: .init(appName: app, vocabulary: vocabulary, precedingText: preceding))
+        return Piece(raw: raw, polished: polished)
+    }
+
+    /// Chmura, a przy błędzie lokalny whisper z tego samego audio.
+    private func transcribePiece(_ piece: [Float], prompt: String, previous: String) async -> String {
+        let vocabulary = defaults.stringArray(forKey: SettingsKeys.customVocabulary) ?? []
+        let keywords = vocabulary + Self.builtInKeywords
+        let stitch = previous.split(separator: " ").suffix(20).joined(separator: " ")
+        let fullPrompt = stitch.isEmpty ? prompt : "\(prompt) Poprzedni fragment: \(stitch)"
+        let seconds = Double(piece.count) / Double(Self.sampleRate)
+        let started = Date()
+        do {
+            let text = try await transcriber.transcribe(
+                samples: piece, languages: FlowSettings.transcriptionLanguages(defaults),
+                keywords: keywords, prompt: fullPrompt, timeout: 6 + seconds * 0.4
+            )
+            DebugLog.write("CloudASR", String(format: "gpt-transcribe: %.1f s audio → %.2f s", seconds, Date().timeIntervalSince(started)))
+            return text
+        } catch {
+            DebugLog.write("CloudASR", "chmura nie odpowiedziała (\(error.localizedDescription)) — liczę lokalnie")
+            let local = await fallback.transcribeExternal(samples: piece, prompt: vocabulary.joined(separator: ", "))
+            return TranscriptCleanup.isJunk(local) ? "" : local
+        }
+    }
+
+    /// Terminy, które padają u Wojtka codziennie i których żaden model nie zna
+    /// z pisowni. Słownik użytkownika dochodzi przed nimi.
+    static let builtInKeywords = ["voice command", "Claude", "Claude Code", "Codex", "T3 Code", "VoiceFlow", "Coolify", "Supabase", "CRM", "Opus", "Fable", "Sonnet", "Haiku"]
+
+    // MARK: - Pomocnicze (czyste, testowane)
+
+    /// Środek najcichszego 200-milisekundowego okna i jego RMS.
+    static func quietestPoint(in samples: [Float], from start: Int, to end: Int) -> (index: Int, rms: Float) {
+        let window = 3_200
+        let hop = 800
+        guard start >= 0, end - start > window else { return (end, 0) }
+        var bestIndex = start
+        var bestEnergy = Float.greatestFiniteMagnitude
+        var index = start
+        while index + window <= end {
+            var sum: Float = 0
+            for i in index..<(index + window) { sum += samples[i] * samples[i] }
+            if sum < bestEnergy { bestEnergy = sum; bestIndex = index }
+            index += hop
+        }
+        return (bestIndex + window / 2, (bestEnergy / Float(window)).squareRoot())
+    }
+
+    /// Czy w nagraniu w ogóle jest głos — 0,3 s ponad progiem. Chroni przed
+    /// wysyłaniem ciszy (stuknięcie klawisza) i halucynacjami na pustym audio.
+    static func hasSpeech(_ samples: [Float], threshold: Float = 0.02) -> Bool {
+        guard samples.count >= sampleRate / 4 else { return false }
+        let window = 1_600
+        var loudWindows = 0
+        var index = 0
+        while index + window <= samples.count {
+            var sum: Float = 0
+            for i in index..<(index + window) { sum += samples[i] * samples[i] }
+            if (sum / Float(window)).squareRoot() > threshold { loudWindows += 1 }
+            if loudWindows >= 3 { return true }
+            index += window
+        }
+        return false
+    }
+
+    private func resample(_ buffer: AVAudioPCMBuffer) -> [Float]? {
+        if converter == nil || converterSourceFormat != buffer.format {
+            converter = AVAudioConverter(from: buffer.format, to: targetFormat)
+            converterSourceFormat = buffer.format
+        }
+        guard let converter else { return nil }
+        let ratio = targetFormat.sampleRate / buffer.format.sampleRate
+        let capacity = AVAudioFrameCount(Double(buffer.frameLength) * ratio) + 16
+        guard let out = AVAudioPCMBuffer(pcmFormat: targetFormat, frameCapacity: capacity) else { return nil }
+        var provided = false
+        var error: NSError?
+        let status = converter.convert(to: out, error: &error) { _, outStatus in
+            if provided { outStatus.pointee = .noDataNow; return nil }
+            provided = true
+            outStatus.pointee = .haveData
+            return buffer
+        }
+        guard status != .error, error == nil, let channel = out.floatChannelData else { return nil }
+        return Array(UnsafeBufferPointer(start: channel[0], count: Int(out.frameLength)))
+    }
+}

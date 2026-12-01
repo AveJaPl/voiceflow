@@ -39,6 +39,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var sharedAudioCapture: AudioCapture?
     private let notesStore = NotesStore()
     private let pillController = PillWindowController()
+    /// Asystent głosowy (Claude + Codex + ElevenLabs) — patrz `AssistantController`.
+    private let assistant = AssistantController()
+    /// Osobny skrót asystenta (opcjonalny, `FlowSettings.assistantHotkeyKeyCode`).
+    private var assistantHotkeyMonitor: HotkeyMonitor?
+    private var assistantEscapeMonitor: Any?
     private var pillHideWorkItem: DispatchWorkItem?
     private let settingsModel = SettingsModel()
     private var settingsWindow: NSWindow?
@@ -75,7 +80,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        // Testy jednostkowe ładują aplikację jako host. Bez tej bramki każdy
+        // przebieg testów zakładał globalny skrót, łączył się z siecią i ładował
+        // model whispera obok zainstalowanej kopii aplikacji.
+        if ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil { return }
         DebugLog.write("App", "=== start VoiceFlow, pid \(ProcessInfo.processInfo.processIdentifier) ===")
+        // Klucze API PRZED wyborem silnika — od klucza OpenAI zależy, czy
+        // domyślny jest tryb Flow.
+        APIKeys.shared.importFromDefaultsIfNeeded()
         if CommandLine.arguments.contains("--pill-demo") {
             runPillDemo()
             return
@@ -87,7 +99,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         setupStatusItem()
         requestAccessibilityPermissionIfNeeded()
         setupSessionController()
+        setupAssistant()
         setupHotkey()
+        setupAssistantHotkey()
         importPairingTokenIfNeeded()
         setupEngineShare()
 
@@ -202,6 +216,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let mainItem = NSMenuItem(title: "Otwórz voiceflow", action: #selector(showMainWindow), keyEquivalent: "o")
         mainItem.target = self
         menu.addItem(mainItem)
+        let assistantItem = NSMenuItem(title: "Rozmowa z asystentem", action: #selector(openAssistant), keyEquivalent: "a")
+        assistantItem.target = self
+        menu.addItem(assistantItem)
         let settingsItem = NSMenuItem(title: "Ustawienia…", action: #selector(showSettings), keyEquivalent: ",")
         settingsItem.target = self
         menu.addItem(settingsItem)
@@ -265,6 +282,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         NSApp.activate(ignoringOtherApps: true)
     }
 
+    @objc private func openAssistant() {
+        assistant.open()
+    }
+
     @objc private func runInjectionSelfTest() {
         Task { [weak self] in
             await self?.sessionController?.runInjectionSelfTest()
@@ -302,7 +323,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             let storedLanguage = UserDefaults.standard.string(forKey: SettingsKeys.language)
                 .flatMap(DictationLanguage.init(rawValue:)) ?? .automatic
             let engine = try makeSpeechEngine(for: storedLanguage)
-            whisperEngine = engine as? WhisperSpeechEngine
+            whisperEngine = (engine as? WhisperSpeechEngine) ?? (engine as? CloudSpeechEngine)?.fallback
             // Słownik użytkownika (§Zadanie 1 audytu) scalony z domyślnym RAZ,
             // przy starcie — Formatter jest tworzony jeden raz tutaj, tak samo
             // jak silnik ASR wyżej, więc zmiana w Ustawieniach wymaga restartu
@@ -353,6 +374,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     self.pillController.model.phase = .transcribing
                 }
             }
+            controller.onFinalizingDetail = { [weak self] detail in
+                self?.pillController.model.finalizingDetail = detail
+            }
             controller.onAudioLevel = { [weak self] level in
                 self?.pillController.model.audioLevel = level
             }
@@ -374,10 +398,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// żeby awaria serwera Apple z 2026-08-10 (zero wyniku, zero błędu, patrz
     /// docs/plans/whisper-local-engine-pl.md) nie mogła się powtórzyć.
     private func makeSpeechEngine(for language: DictationLanguage) throws -> SpeechEngine {
-        let code = language == .polish ? "pl" : language == .english ? "en" : "auto"
-        let storedEngine = UserDefaults.standard.string(forKey: SettingsKeys.speechEngine)
-            .flatMap(SpeechEngineChoice.init(rawValue:)) ?? .whisper
-        switch storedEngine {
+        let code = language == .english ? "en" : "pl"
+        switch SpeechEngineChoice.current() {
+        case .cloud:
+            DebugLog.write("App", "silnik: Flow (gpt-transcribe + wygładzanie), lokalny whisper jako zapas")
+            return CloudSpeechEngine()
         case .whisper: return WhisperSpeechEngine(language: code)
         case .apple: return try AppleSpeechEngine(locale: Locale(identifier: language == .english ? "en-US" : "pl-PL"))
         case .server: return RemoteWhisperEngine(language: code)
@@ -462,6 +487,78 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             } catch {
                 DebugLog.write("Ambient", "wklejanie nie powiodło się: \(error.localizedDescription)")
             }
+        }
+    }
+
+    // MARK: - Asystent
+
+    private func setupAssistant() {
+        pillController.model.assistant = assistant.model
+        sessionController?.onAssistantCommand = { [weak self] command in
+            self?.assistant.handle(command)
+        }
+        sessionController?.isAssistantConversationActive = { [weak self] in
+            self?.assistant.isConversationActive ?? false
+        }
+        assistant.onActiveChanged = { [weak self] active in
+            guard let self else { return }
+            pillHideWorkItem?.cancel()
+            if active {
+                pillController.model.phase = .assistant
+                pillController.show()
+                installAssistantEscapeMonitor()
+            } else {
+                removeAssistantEscapeMonitor()
+                let dictating = sessionController.map { $0.state == .listening || $0.state == .arming } ?? false
+                if !dictating {
+                    pillController.hide()
+                    pillController.model.phase = .idle
+                }
+            }
+        }
+        NotificationCenter.default.addObserver(forName: .assistantCloseRequested, object: nil, queue: .main) { [weak self] _ in
+            Task { @MainActor in self?.assistant.close() }
+        }
+        NotificationCenter.default.addObserver(forName: .assistantStopRequested, object: nil, queue: .main) { [weak self] _ in
+            Task { @MainActor in self?.assistant.stopCurrent() }
+        }
+    }
+
+    /// Escape w trakcie rozmowy: najpierw przerywa to, co trwa, drugi raz zamyka.
+    private func installAssistantEscapeMonitor() {
+        guard assistantEscapeMonitor == nil else { return }
+        assistantEscapeMonitor = NSEvent.addGlobalMonitorForEvents(matching: .keyDown) { [weak self] event in
+            guard event.keyCode == 53 else { return }
+            DispatchQueue.main.async {
+                guard let self, self.sessionController?.state != .listening else { return }
+                if self.assistant.model.status.isBusy || self.assistant.model.status == .speaking {
+                    self.assistant.stopCurrent()
+                } else {
+                    self.assistant.close()
+                }
+            }
+        }
+    }
+
+    private func removeAssistantEscapeMonitor() {
+        if let assistantEscapeMonitor { NSEvent.removeMonitor(assistantEscapeMonitor) }
+        assistantEscapeMonitor = nil
+    }
+
+    /// Osobny modyfikator „tylko do asystenta” — trzymasz, mówisz, puszczasz.
+    private func setupAssistantHotkey() {
+        let code = FlowSettings.assistantHotkeyKeyCode
+        guard code > 0, code != Int(settingsModel.mainHotkey.keyCode) else { return }
+        let monitor = HotkeyMonitor(keyCode: CGKeyCode(code))
+        monitor.onPressed = { [weak self] in
+            guard let self, let session = sessionController else { return }
+            session.nextUtteranceForAssistant = true
+            session.beginUtterance()
+        }
+        monitor.onReleased = { [weak self] in self?.finishUtteranceFromHotkey() }
+        if monitor.start() {
+            DebugLog.write("Hotkey", "skrót asystenta: keyCode=\(code)")
+            assistantHotkeyMonitor = monitor
         }
     }
 
@@ -631,62 +728,70 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// timera schowania, który dopiero co ustawił `.done`, inaczej karta wyniku
     /// znika w tej samej klatce, w której się pojawia.
     private func updatePill(for state: SessionController.State) {
+        // Rozmowa z asystentem: karta zostaje na ekranie, dyktowanie zmienia
+        // tylko jej stopkę (fala w trakcie mówienia, „Myślę” po puszczeniu).
+        if assistant.isConversationActive || (sessionController?.nextUtteranceForAssistant ?? false) {
+            switch state {
+            case .arming, .listening:
+                pillHideWorkItem?.cancel()
+                if !assistant.isConversationActive { assistant.open() }
+                assistant.userStartedSpeaking()
+                pillController.model.phase = .assistant
+                pillController.show()
+                return
+            case .finalizing:
+                assistant.model.status = .thinking
+                return
+            case .done, .idle:
+                return
+            case .error:
+                break
+            }
+        }
         switch state {
         case .arming:
             pillHideWorkItem?.cancel()
-            // NIE czyścimy liveText tutaj — przy kontynuacji tej samej myśli
-            // (krótka przerwa, np. oddech) tekst rośnie dalej z tego samego
-            // miejsca; SessionController sam zdecyduje, czy to świeży start.
+            assistant.userStartedSpeaking()
             pillController.model.audioLevel = 0
+            pillController.model.finalizingDetail = ""
             pillController.model.phase = .arming
             pillController.model.armTrigger += 1
             pillController.show()
         case .listening:
             pillHideWorkItem?.cancel()
-            if pillController.model.liveText.isEmpty {
-                pillController.model.phase = .listening
-            } else {
-                pillController.model.phase = .transcribing
-            }
+            pillController.model.microphoneNote = sharedAudioCapture?.activeDeviceName != nil ? "mikrofon Maca" : nil
+            pillController.model.phase = pillController.model.liveText.isEmpty ? .listening : .transcribing
         case .finalizing:
             pillHideWorkItem?.cancel()
             pillController.model.phase = .finalizing
         case .done:
             pillHideWorkItem?.cancel()
+            // Wypowiedź poszła do asystenta — on pokazuje swoją kartę.
+            if assistant.isConversationActive { return }
             guard !lastFullText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-                // Nic nie rozpoznano (stuknięcie skrótu, cisza). Karta wyniku
-                // wisiałaby wtedy pusta przez 6 sekund i wyglądała jak awaria —
-                // lepiej po prostu zniknąć.
-                pillController.hide()
-                pillController.model.phase = .idle
-                pillController.model.liveText = ""
-                pillController.model.resultText = ""
+                // Nic nie rozpoznano (stuknięcie skrótu, cisza) — po prostu znikamy.
+                hidePill()
                 return
             }
-            pillController.model.resultText = lastFullText
-            pillController.model.phase = .result
-            pillController.show()
-            let work = DispatchWorkItem { [weak self] in
-                self?.pillController.hide()
-                self?.pillController.model.phase = .idle
-                self?.pillController.model.liveText = ""
-                self?.pillController.model.resultText = ""
+            let injected = sessionController?.lastInjectionSucceeded ?? true
+            if injected {
+                // Wispr-owo: krótkie potwierdzenie, bez karty z tekstem, który
+                // i tak już stoi w polu.
+                pillController.model.phase = .inserted
+                pillController.show()
+                schedulePillHide(after: 0.7)
+            } else {
+                pillController.model.resultText = lastFullText
+                pillController.model.phase = .result
+                pillController.show()
+                schedulePillHide(after: 10)
             }
-            pillHideWorkItem = work
-            DispatchQueue.main.asyncAfter(deadline: .now() + 6.0, execute: work)
         case .idle:
-            // Normalnie `.done` (chwilę wcześniej w tym samym cyklu) już
-            // zaplanował(a) chowanie karty wyniku — nie przerywamy go. Ale
-            // `.idle` osiągnięty BEZPOŚREDNIO z `.listening`/`.transcribing`/
-            // `.arming` (bez przejścia przez `.finalizing`/`.done`) to
-            // anulowanie przez Escape (`cancelUtterance`) — tam nikt jeszcze
-            // nie zaplanował chowania pilla, więc robimy to sami, od razu.
+            // `.idle` prosto z nagrywania = anulowanie Escape.
             switch pillController.model.phase {
             case .arming, .listening, .transcribing:
                 pillHideWorkItem?.cancel()
-                pillController.hide()
-                pillController.model.phase = .idle
-                pillController.model.liveText = ""
+                hidePill()
             default:
                 break
             }
@@ -694,13 +799,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             pillHideWorkItem?.cancel()
             pillController.model.phase = .error(reason: reason)
             pillController.show()
-            let work = DispatchWorkItem { [weak self] in
-                self?.pillController.hide()
-                self?.pillController.model.phase = .idle
-            }
-            pillHideWorkItem = work
-            DispatchQueue.main.asyncAfter(deadline: .now() + 3.0, execute: work)
+            schedulePillHide(after: 3.5)
         }
+    }
+
+    private func hidePill() {
+        pillController.hide()
+        pillController.model.phase = .idle
+        pillController.model.liveText = ""
+        pillController.model.resultText = ""
+    }
+
+    private func schedulePillHide(after seconds: Double) {
+        pillHideWorkItem?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            guard let self, !assistant.isConversationActive else { return }
+            hidePill()
+        }
+        pillHideWorkItem = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + seconds, execute: work)
     }
 
     private func updateIcon(for state: SessionController.State) {

@@ -70,9 +70,10 @@ final class PillWindowController: NSObject {
     /// tylko przy przejściu między fazami — realnie rzadko, nie co słowo.
     private static func targetSize(for phase: PillPhase) -> NSSize {
         switch phase {
-        case .result: NSSize(width: 340, height: 164)
-        case .error: NSSize(width: 340, height: 116)
-        default: NSSize(width: 204, height: 54)
+        case .result: NSSize(width: 380, height: 176)
+        case .error: NSSize(width: 360, height: 92)
+        case .assistant: NSSize(width: 460, height: 236)
+        default: NSSize(width: 196, height: 44)
         }
     }
 

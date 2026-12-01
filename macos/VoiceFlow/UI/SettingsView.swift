@@ -121,6 +121,9 @@ enum MainHotkey: String, CaseIterable, Identifiable {
 /// z tą ścieżką, nie dotykać"). Nazwa celowo INNA niż protokół `SpeechEngine`
 /// z `Core/SpeechEngine.swift`, żeby ich nie mylić.
 enum SpeechEngineChoice: String, CaseIterable, Identifiable {
+    /// Tryb „Flow”: OpenAI gpt-transcribe + wygładzanie Claude'em, lokalny
+    /// whisper jako zabezpieczenie. Domyślny, gdy jest klucz OpenAI.
+    case cloud
     /// Domyślny od 2026-08-10 — lokalnie, offline, zero zależności od serwera
     /// Apple (patrz nagłówek pliku VoiceFlowApp.swift o awarii, która to wymusiła).
     case whisper
@@ -133,10 +136,19 @@ enum SpeechEngineChoice: String, CaseIterable, Identifiable {
 
     var label: String {
         switch self {
-        case .whisper: "whisper.cpp (offline, na urządzeniu) — zalecane"
+        case .cloud: "Flow: chmura OpenAI + wygładzanie (najdokładniej)"
+        case .whisper: "whisper.cpp (offline, na urządzeniu)"
         case .apple: "Apple (serwer Apple, wymaga sieci)"
         case .server: "Własny serwer transkrypcji (adres niżej)"
         }
+    }
+
+    /// Zapisany wybór, a bez niego: chmura, jeśli jest klucz OpenAI.
+    static func current(_ defaults: UserDefaults = .standard) -> SpeechEngineChoice {
+        if let stored = defaults.string(forKey: SettingsKeys.speechEngine).flatMap(SpeechEngineChoice.init(rawValue:)) {
+            return stored
+        }
+        return APIKeys.shared.hasKey(.openAI) ? .cloud : .whisper
     }
 }
 

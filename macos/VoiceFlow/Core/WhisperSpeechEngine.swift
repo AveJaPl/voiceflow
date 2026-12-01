@@ -320,7 +320,10 @@ final class WhisperSpeechEngine: SpeechEngine {
         queue.async { [weak self] in
             guard let self else { return }
             let selectedLanguage = self.defaults.string(forKey: SettingsKeys.language) ?? "automatic"
-            self.language = selectedLanguage == "polish" ? "pl" : selectedLanguage == "english" ? "en" : "auto"
+            // „Automatycznie” = polski. Whisper z `auto` zgaduje język z pierwszych
+            // sekund i na zaszumionym nagraniu z AirPods wybierał rosyjski
+            // (1.12.2026: „[wypowiedź w języku rosyjskim]” zamiast 55 s dyktowania).
+            self.language = selectedLanguage == "english" ? "en" : "pl"
             if self.loadedModelChoice != WhisperModelChoice.current(self.defaults) { self.context = nil }
             idleUnloadTimer?.cancel()
             idleUnloadTimer = nil

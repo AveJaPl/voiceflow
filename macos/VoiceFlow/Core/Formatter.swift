@@ -75,7 +75,7 @@ final class Formatter {
     /// Znany kompromis: złapie też garstkę prawdziwych krótkich słów zbudowanych
     /// wyłącznie z tych liter (np. angielskie "hum", "yum") — rzadkie w realnym
     /// dyktowaniu, akceptowalne w zamian za złapanie WSZYSTKICH wariantów "mmm".
-    private static let elongatedFillerPattern = "(?i)\\b[myehu]{2,}\\b"
+    private static let elongatedFillerPattern = TranscriptCleanup.hesitationPattern
 
     private let dictionary: [String: String]
     private let fillers: Set<String>

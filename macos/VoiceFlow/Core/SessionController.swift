@@ -69,6 +69,18 @@ final class SessionController {
     /// do ramki `injected` dla telefonu — telefon czeka na to potwierdzenie
     /// z timeoutem, więc hak MUSI być wołany na każdej ścieżce zakończenia.
     var onUtteranceFinished: ((String, Bool) -> Void)?
+    /// Wypowiedź zaczęła się od frazy asystenta („voice command …”). Tekst NIE
+    /// trafia do aplikacji; dostaje go asystent (reszta po frazie, może być pusta).
+    var onAssistantCommand: ((String) -> Void)?
+    /// Rozmowa z asystentem trwa — każda wypowiedź idzie do niego bez frazy.
+    var isAssistantConversationActive: (() -> Bool)?
+    /// Ustawiane przed `beginUtterance()` przez osobny skrót asystenta: ta
+    /// jedna wypowiedź idzie do asystenta niezależnie od treści.
+    var nextUtteranceForAssistant = false
+    private var utteranceForAssistant = false
+    /// Faza domykania widoczna w pillu: „Przepisuję” → „Wygładzam”.
+    var onFinalizingDetail: ((String) -> Void)?
+    private let polisher = TextPolisher()
 
     private var updatesTask: Task<Void, Never>?
     private var speechOnsetAt: CFTimeInterval?
@@ -83,7 +95,7 @@ final class SessionController {
         UserDefaults.standard.string(forKey: SettingsKeys.insertionMode) == InsertionMode.showThenInsert.rawValue
     }
     /// Czy ostatnie `applyFinal` dowiozło tekst do aplikacji docelowej.
-    private var lastInjectionSucceeded = true
+    private(set) var lastInjectionSucceeded = true
     /// `id` bieżącej notatki dla ciągu kontynuowanych wypowiedzi — ta sama myśl
     /// nadpisuje jedną notatkę zamiast tworzyć nową przy każdym puszczeniu skrótu.
     private var currentNoteID: UUID?
@@ -307,6 +319,8 @@ final class SessionController {
         currentText = ""
         currentNoteID = nil
         rawTextAccumulator = ""
+        utteranceForAssistant = nextUtteranceForAssistant || (isAssistantConversationActive?() ?? false)
+        nextUtteranceForAssistant = false
         onUtteranceTextChange?("")
         DebugLog.write("Session", "beginUtterance: frontmost=\(focus.frontmostBundleID ?? "nil"), mode=\(focus.mode)")
         speechOnsetAt = nil
@@ -401,9 +415,47 @@ final class SessionController {
         // `engineFinal` to pełny przebieg po całym nagraniu (whisper). `nil` znaczy
         // „nie mam nic lepszego" — wtedy zostaje tekst narosły w strumieniu, tak jak
         // dla silnika Apple.
+        onFinalizingDetail?("Przepisuję")
         let engineFinal = await engine.endUtterance()
         let finalRaw = engineFinal ?? differ.displayedText
-        let formatted = formatter.format(finalRaw, isSentenceStart: true, endsUtterance: true)
+        var rawForHistory = rawTextAccumulator.isEmpty ? finalRaw : rawTextAccumulator
+        var alreadyPolished = false
+        if let cloud = engine as? CloudSpeechEngine, engineFinal != nil {
+            rawForHistory = cloud.lastRawText
+            alreadyPolished = cloud.lastWasPolished
+        }
+
+        // „voice command …” na początku albo trwająca rozmowa / skrót asystenta:
+        // to polecenie dla asystenta, nie tekst do wklejenia.
+        let prefixed = DictationCommands.assistantCommand(in: rawForHistory) ?? DictationCommands.assistantCommand(in: finalRaw)
+        let forAssistant = utteranceForAssistant && !finalRaw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        if FlowSettings.assistantEnabled, let command = prefixed ?? (forAssistant ? TranscriptCleanup.basic(finalRaw) : nil) {
+            DebugLog.write("Session", "fraza asystenta — przekazuję polecenie (\(command.count) znaków), nic nie wklejam")
+            if !roomReportedThisUtterance {
+                roomReportedThisUtterance = true
+                room.reportCancelled()
+            }
+            segmenter.reset()
+            onUtteranceFinished?("", false)
+            currentText = ""
+            state = .done
+            state = .idle
+            onAssistantCommand?(command)
+            return
+        }
+
+        var cleaned = alreadyPolished ? finalRaw : TranscriptCleanup.basic(finalRaw)
+        if !alreadyPolished, FlowSettings.polishEnabled, !cleaned.isEmpty {
+            onFinalizingDetail?("Wygładzam")
+            let vocabulary = (UserDefaults.standard.stringArray(forKey: SettingsKeys.customVocabulary) ?? []) + CloudSpeechEngine.builtInKeywords
+            let app = NSWorkspace.shared.frontmostApplication?.localizedName ?? ""
+            if let polished = await polisher.polish(cleaned, context: .init(appName: app, vocabulary: vocabulary)) {
+                cleaned = polished
+            }
+        }
+        let (withoutEnter, pressEnter) = FlowSettings.pressEnterCommand
+            ? DictationCommands.stripPressEnter(cleaned) : (cleaned, false)
+        let formatted = formatter.format(withoutEnter, isSentenceStart: true, endsUtterance: true)
 
         // Puszczenie skrótu ZANIM ASR zdążył cokolwiek zwrócić (bardzo szybkie
         // stuknięcie, albo cisza) dawało puste `formatted` — a `applyFinal`
@@ -412,6 +464,12 @@ final class SessionController {
         // Zaobserwowane realnie: 9 pustych applyFinal z rzędu w jednej sesji.
         if !formatted.isEmpty {
             applyFinal(formatted)
+            if pressEnter, lastInjectionSucceeded {
+                // Wklejenie ⌘V musi dojść do aplikacji, zanim naciśniemy Return.
+                try? await Task.sleep(nanoseconds: 120_000_000)
+                try? CGEventKeyCombo.post(keyCode: 36, flags: [])
+                DebugLog.write("Inject", "komenda „enter” — naciśnięty Return")
+            }
 
             let duration = utteranceStartedAt.map { Date().timeIntervalSince($0) } ?? 0
             let noteID = currentNoteID ?? UUID()
@@ -419,7 +477,7 @@ final class SessionController {
             let note = Note(
                 id: noteID,
                 finalText: formatted,
-                rawText: rawTextAccumulator.isEmpty ? finalRaw : rawTextAccumulator,
+                rawText: rawForHistory,
                 targetBundleID: NSWorkspace.shared.frontmostApplication?.bundleIdentifier,
                 duration: duration,
                 injected: lastInjectionSucceeded

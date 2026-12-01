@@ -7,7 +7,9 @@ import os.log
 /// bufora — bez pośrednich kolejek między tapem a konsumentem (§5d, dźwignia 5).
 final class AudioCapture {
     private let log = Logger(subsystem: "io.github.avejapl.voiceflow", category: "AudioCapture")
-    private let engine = AVAudioEngine()
+    private var engine = AVAudioEngine()
+    /// Urządzenie, na którym faktycznie nagrywamy (nazwa do logu i pilla).
+    private(set) var activeDeviceName: String?
     private let deliveryQueue = DispatchQueue(label: "io.github.avejapl.voiceflow.audio", qos: .userInteractive)
     /// Prawdziwy mikrofon, przypięty NA SZTYWNO — patrz `pinToCurrentDefaultInput()`.
     private var pinnedDeviceID: AudioDeviceID?
@@ -94,6 +96,7 @@ final class AudioCapture {
             isRunning = true
             return
         }
+        selectInputDeviceForThisRecording()
         let input = engine.inputNode
         let format = input.outputFormat(forBus: 0)
 
@@ -139,6 +142,52 @@ final class AudioCapture {
         log.info("AudioCapture stopped")
     }
 
+    // MARK: - Wybór mikrofonu
+
+    /// Słuchawki Bluetooth nagrywają w trybie rozmów (zmierzone 1.12.2026:
+    /// AirPods Pro jako wejście domyślne = 24 kHz), a otwarcie ich mikrofonu
+    /// przełącza w ten tryb też odsłuch. Gdy ustawienie każe, nagrywamy wtedy
+    /// wbudowanym mikrofonem.
+    ///
+    /// Bezpieczeństwo: urządzenie ustawiamy na ŚWIEŻYM `AVAudioEngine`, zanim
+    /// ktokolwiek odczyta format wejścia. Crash z 2026-08-09 brał się z
+    /// przepinania urządzenia w silniku, który już miał zainstalowany tap.
+    private func selectInputDeviceForThisRecording() {
+        let mode = FlowSettings.microphoneMode
+        let defaultInput = AudioDevices.defaultInputDevice()
+        var wanted: AudioDeviceID?
+        switch mode {
+        case .system:
+            wanted = nil
+        case .builtIn:
+            wanted = AudioDevices.builtInMicrophone()
+        case .builtInWhenBluetooth:
+            if let defaultInput, AudioDevices.isBluetooth(defaultInput) {
+                wanted = AudioDevices.builtInMicrophone()
+            }
+        }
+        if let wanted, wanted != defaultInput {
+            let fresh = AVAudioEngine()
+            guard let unit = fresh.inputNode.audioUnit else { return }
+            var device = wanted
+            let status = AudioUnitSetProperty(unit, kAudioOutputUnitProperty_CurrentDevice, kAudioUnitScope_Global, 0,
+                                              &device, UInt32(MemoryLayout<AudioDeviceID>.size))
+            if status == noErr {
+                engine = fresh
+                activeDeviceName = AudioDevices.name(of: wanted)
+                DebugLog.write("Audio", "nagrywam z: \(activeDeviceName ?? "?") (wejście systemowe: \(defaultInput.flatMap(AudioDevices.name(of:)) ?? "?"))")
+                return
+            }
+            DebugLog.write("Audio", "nie udało się przepiąć na wbudowany mikrofon (\(status)) — zostaje wejście systemowe")
+        }
+        // Wejście systemowe. Jeśli poprzednie nagranie szło z innego urządzenia,
+        // wracamy do świeżego silnika, który idzie za systemem.
+        if activeDeviceName != nil, engine.inputNode.audioUnit != nil {
+            engine = AVAudioEngine()
+        }
+        activeDeviceName = nil
+    }
+
     private static func rms(of buffer: AVAudioPCMBuffer) -> Float {
         guard let channelData = buffer.floatChannelData else { return 0 }
         let frameCount = Int(buffer.frameLength)
@@ -150,5 +199,66 @@ final class AudioCapture {
             sum += s * s
         }
         return sqrt(sum / Float(frameCount))
+    }
+}
+
+/// Odczyty CoreAudio potrzebne do wyboru mikrofonu.
+enum AudioDevices {
+    private static func property<T>(_ object: AudioObjectID, _ selector: AudioObjectPropertySelector,
+                                    scope: AudioObjectPropertyScope = kAudioObjectPropertyScopeGlobal, initial: T) -> T? {
+        var value = initial
+        var size = UInt32(MemoryLayout<T>.size)
+        var address = AudioObjectPropertyAddress(mSelector: selector, mScope: scope, mElement: kAudioObjectPropertyElementMain)
+        let status = AudioObjectGetPropertyData(object, &address, 0, nil, &size, &value)
+        return status == noErr ? value : nil
+    }
+
+    static func defaultInputDevice() -> AudioDeviceID? {
+        property(AudioObjectID(kAudioObjectSystemObject), kAudioHardwarePropertyDefaultInputDevice, initial: AudioDeviceID(0))
+    }
+
+    static func transportType(_ device: AudioDeviceID) -> UInt32? {
+        property(device, kAudioDevicePropertyTransportType, initial: UInt32(0))
+    }
+
+    static func isBluetooth(_ device: AudioDeviceID) -> Bool {
+        let transport = transportType(device)
+        return transport == kAudioDeviceTransportTypeBluetooth || transport == kAudioDeviceTransportTypeBluetoothLE
+    }
+
+    static func name(of device: AudioDeviceID) -> String? {
+        var name: Unmanaged<CFString>?
+        var size = UInt32(MemoryLayout<Unmanaged<CFString>?>.size)
+        var address = AudioObjectPropertyAddress(mSelector: kAudioObjectPropertyName, mScope: kAudioObjectPropertyScopeGlobal,
+                                                 mElement: kAudioObjectPropertyElementMain)
+        guard AudioObjectGetPropertyData(device, &address, 0, nil, &size, &name) == noErr, let name else { return nil }
+        return name.takeRetainedValue() as String
+    }
+
+    static func allDevices() -> [AudioDeviceID] {
+        var address = AudioObjectPropertyAddress(mSelector: kAudioHardwarePropertyDevices, mScope: kAudioObjectPropertyScopeGlobal,
+                                                 mElement: kAudioObjectPropertyElementMain)
+        var size: UInt32 = 0
+        guard AudioObjectGetPropertyDataSize(AudioObjectID(kAudioObjectSystemObject), &address, 0, nil, &size) == noErr else { return [] }
+        var devices = [AudioDeviceID](repeating: 0, count: Int(size) / MemoryLayout<AudioDeviceID>.size)
+        guard AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject), &address, 0, nil, &size, &devices) == noErr else { return [] }
+        return devices
+    }
+
+    static func hasInputChannels(_ device: AudioDeviceID) -> Bool {
+        var address = AudioObjectPropertyAddress(mSelector: kAudioDevicePropertyStreamConfiguration, mScope: kAudioDevicePropertyScopeInput,
+                                                 mElement: kAudioObjectPropertyElementMain)
+        var size: UInt32 = 0
+        guard AudioObjectGetPropertyDataSize(device, &address, 0, nil, &size) == noErr, size > 0 else { return false }
+        let raw = UnsafeMutableRawPointer.allocate(byteCount: Int(size), alignment: MemoryLayout<AudioBufferList>.alignment)
+        defer { raw.deallocate() }
+        guard AudioObjectGetPropertyData(device, &address, 0, nil, &size, raw) == noErr else { return false }
+        let list = UnsafeMutableAudioBufferListPointer(raw.assumingMemoryBound(to: AudioBufferList.self))
+        return list.contains { $0.mNumberChannels > 0 }
+    }
+
+    /// Wbudowany mikrofon Maca (transport BuiltIn z kanałami wejścia).
+    static func builtInMicrophone() -> AudioDeviceID? {
+        allDevices().first { transportType($0) == kAudioDeviceTransportTypeBuiltIn && hasInputChannels($0) }
     }
 }

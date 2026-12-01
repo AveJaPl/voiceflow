@@ -39,7 +39,7 @@ struct FlowSettingsSections: View {
                 ],
                 selection: $polishModel
             )
-            VFSettingToggle(title: "Komenda „enter”", subtitle: "„…, enter” na końcu dyktowania wysyła wiadomość (Return po wklejeniu).", isOn: $pressEnter)
+            VFSettingToggle(title: "Komenda „naciśnij enter”", subtitle: "„…, naciśnij enter” na końcu dyktowania wysyła wiadomość (Return po wklejeniu).", isOn: $pressEnter)
             VFHint("Czysty, krótki tekst z rozpoznawania nie idzie do modelu — oszczędza to ułamek sekundy. Gdy wynik modelu wygląda na odpowiedź zamiast poprawionego tekstu, wklejany jest tekst po prostym czyszczeniu.")
         }
 

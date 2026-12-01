@@ -253,10 +253,10 @@ final class WhisperSpeechEngine: SpeechEngine {
     /// przebieg, te same parametry co przebieg końcowy. Ustawia się w kolejce
     /// za lokalnym dyktowaniem (`queue` jest szeregowa), więc żądanie z sieci
     /// nigdy nie przerywa wypowiedzi użytkownika w połowie.
-    func transcribeExternal(samples: [Float], prompt: String) async -> String {
+    func transcribeExternal(samples: [Float], prompt: String, language requestedLanguage: String? = nil) async -> String {
         guard let context = try? await ensureLoaded() else { return "" }
         scheduleIdleUnload()
-        let language = self.language
+        let language = requestedLanguage ?? self.language
         let beam = queue.sync { finalBeamSize }
         let vad = queue.sync { vadModelPath }
         return await withCheckedContinuation { continuation in

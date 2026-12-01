@@ -78,25 +78,29 @@ enum DictationCommands {
         return nil
     }
 
-    static let enterSuffixes = ["naciśnij enter", "nacisnij enter", "press enter", "wciśnij enter", "enter"]
+    /// Tylko jednoznaczna fraza sterująca. Gołe „enter” na końcu zdania
+    /// („zatwierdza się klawiszem Enter.”) nie może wysyłać wiadomości.
+    static let enterPattern = "(?i)[\\s,;:.…-]*\\b(?:naciśnij|nacisnij|wciśnij|wcisnij|press)\\s+enter[\\s.!…]*$"
 
-    /// „…, enter.” na końcu: zwraca tekst bez komendy i `true`, a aplikacja po
-    /// wklejeniu naciska Return (wysłanie wiadomości w czacie).
+    /// „…, naciśnij enter.” na końcu: zwraca tekst bez komendy (z zachowanym
+    /// formatowaniem — akapity i listy zostają) i `true`, a aplikacja po
+    /// wklejeniu naciska Return.
     static func stripPressEnter(_ text: String) -> (text: String, pressEnter: Bool) {
-        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        let normalized = HallucinationFilter.normalize(trimmed)
-        for suffix in enterSuffixes {
-            let suffixNormalized = HallucinationFilter.normalize(suffix)
-            guard normalized == suffixNormalized || normalized.hasSuffix(" " + suffixNormalized) else { continue }
-            let wordCount = suffix.split(separator: " ").count
-            var words = trimmed.split(whereSeparator: { $0.isWhitespace }).map(String.init)
-            words.removeLast(min(wordCount, words.count))
-            var rest = words.joined(separator: " ").trimmingCharacters(in: .whitespaces)
-            // Przecinek przed komendą („wyślę to jutro, enter.”) zamieniamy na kropkę.
-            while let last = rest.last, ",;:".contains(last) { rest.removeLast() }
-            if !rest.isEmpty, let last = rest.last, !".!?…".contains(last) { rest += "." }
-            return (rest, true)
+        guard let range = text.range(of: enterPattern, options: .regularExpression) else {
+            return (text.trimmingCharacters(in: .whitespacesAndNewlines), false)
         }
-        return (trimmed, false)
+        var rest = String(text[..<range.lowerBound])
+        while let last = rest.last, last.isWhitespace || ",;:".contains(last) { rest.removeLast() }
+        if !rest.isEmpty, let last = rest.last, !".!?…".contains(last), !rest.hasSuffix("\n") { rest += "." }
+        return (rest, true)
+    }
+
+    /// Czy początek hipotezy może być frazą asystenta (całą albo jej początkiem).
+    static func mayBeAssistantPrefix(_ text: String) -> Bool {
+        let normalized = HallucinationFilter.normalize(text)
+        guard !normalized.isEmpty else { return false }
+        return assistantPrefixes.contains { prefix in
+            prefix.hasPrefix(normalized) || normalized == prefix || normalized.hasPrefix(prefix + " ")
+        }
     }
 }

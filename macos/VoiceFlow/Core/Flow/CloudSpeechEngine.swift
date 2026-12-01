@@ -264,8 +264,11 @@ final class CloudSpeechEngine: SpeechEngine {
             DebugLog.write("CloudASR", String(format: "gpt-transcribe: %.1f s audio → %.2f s", seconds, Date().timeIntervalSince(started)))
             return text
         } catch {
+            // Escape anuluje zadania kawałków — wtedy NIE liczymy lokalnie.
+            if Task.isCancelled || (error as? URLError)?.code == .cancelled || error is CancellationError { return "" }
             DebugLog.write("CloudASR", "chmura nie odpowiedziała (\(error.localizedDescription)) — liczę lokalnie")
-            let local = await fallback.transcribeExternal(samples: piece, prompt: vocabulary.joined(separator: ", "))
+            let language = defaults.string(forKey: SettingsKeys.language) == "english" ? "en" : "pl"
+            let local = await fallback.transcribeExternal(samples: piece, prompt: vocabulary.joined(separator: ", "), language: language)
             return TranscriptCleanup.isJunk(local) ? "" : local
         }
     }

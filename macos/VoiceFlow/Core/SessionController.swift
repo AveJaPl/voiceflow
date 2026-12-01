@@ -321,6 +321,8 @@ final class SessionController {
         rawTextAccumulator = ""
         utteranceForAssistant = nextUtteranceForAssistant || (isAssistantConversationActive?() ?? false)
         nextUtteranceForAssistant = false
+        // Wypowiedź do asystenta nie może wpisywać się na żywo do aplikacji.
+        if utteranceForAssistant { currentInjectionMode = .clipboardFallback }
         onUtteranceTextChange?("")
         DebugLog.write("Session", "beginUtterance: frontmost=\(focus.frontmostBundleID ?? "nil"), mode=\(focus.mode)")
         speechOnsetAt = nil
@@ -436,12 +438,21 @@ final class SessionController {
                 roomReportedThisUtterance = true
                 room.reportCancelled()
             }
+            if currentInjectionMode == .liveTyping, !differ.displayedText.isEmpty {
+                // Hipotezy zdążyły trafić do pola — sprzątamy je.
+                try? injector.apply(InjectionPlan(deleteCount: differ.displayedText.count, insert: ""))
+                differ.reset()
+            }
             segmenter.reset()
             onUtteranceFinished?("", false)
             currentText = ""
             state = .done
             state = .idle
             onAssistantCommand?(command)
+            if beginPendingAfterFinish {
+                beginPendingAfterFinish = false
+                beginUtterance()
+            }
             return
         }
 
@@ -649,6 +660,14 @@ final class SessionController {
         }
         currentText = differ.displayedText
         guard currentInjectionMode == .liveTyping else { return }
+        // Początek wypowiedzi wygląda na „voice command…”: przechodzimy na
+        // wstawianie na końcu, ZANIM cokolwiek trafi do pola. Inaczej fraza
+        // asystenta zostałaby wpisana (albo nadpisała zaznaczenie).
+        if FlowSettings.assistantEnabled, DictationCommands.mayBeAssistantPrefix(differ.displayedText) {
+            DebugLog.write("Inject", "początek jak fraza asystenta — wstrzymuję pisanie na żywo")
+            currentInjectionMode = .clipboardFallback
+            return
+        }
         do {
             try injector.apply(plan)
             DebugLog.write("Inject", "live OK: delete=\(plan.deleteCount) insert=\"\(plan.insert)\"")

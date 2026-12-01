@@ -75,3 +75,34 @@ Jev (`jev-1.13.0`, TypeSafe) jako router intencji: 0,24–0,35 s, 5/5 trafnych k
 - Build + testy `xcodebuild`, pomiar end-to-end na nagraniach z Mad Doga przez tryb testowy bez mikrofonu.
 - Instalacja na Macu Wojtka podpisem Developer ID (`tools/release-mac.sh`), żeby nie zgubić uprawnień TCC.
   Publikacja wydania na GitHubie dopiero po odbiorze.
+
+## Wynik (1.12.2026)
+
+Wdrożone na gałęzi `apple/voice-agent`, zainstalowane na Macu Wojtka jako 0.9.0 (ten sam podpis Apple
+Development co poprzednia wersja, więc uprawnienia Dostępności i Mikrofonu zostały).
+
+Pomiary przez kod aplikacji (`LiveFlowTests`, prawdziwe API, nagrania karmione w tempie mówienia):
+
+| Nagranie | Audio | Po puszczeniu klawisza |
+| --- | --- | --- |
+| Rolka Wojtka z dublami (IMG_7050) | 70 s | 0,01–2,3 s (grupy wygładzone w tle) |
+| To samo pasmem 300–3400 Hz, 8 kHz (jak słuchawki BT) | 70 s | 0,02 s, transkrypcja bez strat |
+| Syntetyczne dyktowanie z „yyy/generalnie/w sensie”, autopoprawką | 27,6 s | 1,95 s |
+| Krótka wypowiedź z rolki | 40 s, ogon 5 s | 0,65 s |
+
+Przykład wygładzenia: „Yyy, dobra, to generalnie chciałbym, żeby, żeby w CRM-ie w zakładce leady, w sensie, była taka,
+taka nowa kolumna… spotkanie przesuń na piątek, nie, na sobotę, na dziesiątą” → „Dobra, chciałbym, żeby w CRM-ie,
+w zakładce leady, była nowa kolumna z datą ostatniego kontaktu. I żeby to się sortowało od najstarszego. A, i spotkanie
+z Robertem przesuń na sobotę, na 10:00.”
+
+Asystent (`LiveAssistantTests`): pytanie z wiedzy 1,55 s do odpowiedzi, pogoda z wyszukiwaniem 2,3 s, sprawdzenie dysku
+przez Codexa 8,9 s; Codex otworzył Kalkulator przez computer-use (cua) i podał wynik w 38 s. `strict` w definicjach
+narzędzi dokładał 1–2 s (kompilacja gramatyki) — usunięty.
+
+Recenzja Codexa (gpt-6.1-sol): runda 1 — 9 realnych defektów, wszystkie poprawione w `00896bc`.
+
+Otwarte:
+- Notaryzacja: Apple zwraca 403 „required agreement is missing or has expired”. Właściciel konta musi zaakceptować
+  umowę na developer.apple.com; do tego czasu nie da się opublikować wydania przez `tools/release-mac.sh`.
+- Nie sprawdzone na żywo: dyktowanie własnym głosem (agent nie mówi), przełączenie na wbudowany mikrofon przy
+  podłączonych AirPods, Chrome przez `chrome-wojtek` z poziomu asystenta.

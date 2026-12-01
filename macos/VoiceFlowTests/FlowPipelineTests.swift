@@ -181,3 +181,27 @@ final class AssistantHelpersTests: XCTestCase {
         XCTAssertTrue(prompt.contains("Chrome"))
     }
 }
+
+final class PolishGateTests: XCTestCase {
+    func testCleanShortTextSkipsLLM() {
+        XCTAssertFalse(TextPolisher.needsPolish("Wyślij mi jutro ofertę dla Innochem."))
+        XCTAssertTrue(TextPolisher.needsPolish("Generalnie wyślij mi jutro ofertę."))
+        XCTAssertTrue(TextPolisher.needsPolish("Wyślij w piątek, a nie, w sobotę."))
+        XCTAssertTrue(TextPolisher.needsPolish("Wyślij wyślij mi to."))
+        XCTAssertTrue(TextPolisher.needsPolish("Yyy, wyślij to."))
+    }
+}
+
+final class PlausibilityOverlapTests: XCTestCase {
+    func testDedupedRetakesAreAccepted() {
+        let raw = String(repeating: "Do obu podpinam MCP, czyli Model Context Protocol, to takie połączenie między agentami AI a narzędziami. ", count: 3)
+        let polished = "Do obu podpinam MCP, czyli Model Context Protocol, to takie połączenie między agentami AI a narzędziami."
+        XCTAssertTrue(TextPolisher.isPlausibleCleanup(raw: raw, polished: polished))
+    }
+
+    func testAnswerOfSimilarLengthIsRejected() {
+        let raw = "Jaka jest stolica Australii i ile ma mieszkańców, bo nie pamiętam tego wcale."
+        let answer = "Stolicą Australii jest Canberra, liczy około czterystu pięćdziesięciu tysięcy osób."
+        XCTAssertFalse(TextPolisher.isPlausibleCleanup(raw: raw, polished: answer))
+    }
+}

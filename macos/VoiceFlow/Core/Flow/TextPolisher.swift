@@ -30,6 +30,7 @@ struct TextPolisher {
     - Remove: hesitation sounds (yyy, eee, mmm, hmm, ehm); verbal tics that carry no meaning — in Polish speech these are almost always "tak jakby", "w sensie", "generalnie", "jakby", "no", "no i", "znaczy", "po prostu", "jakoś", "wiesz", "kurczę" used as filler (delete every such occurrence; keep the word only when it is the actual content, e.g. "generalnie się zgadzam" meaning "in general"); false starts and abandoned half-sentences; immediately repeated words or phrases ("do obu, do obu podpinam" → "do obu podpinam", "poczyść. Poczyść" → "poczyść").
     - The result should read like what the user would have typed by hand: same words, minus the tics and stumbles, with correct punctuation.
     - Apply self-corrections: when the user corrects themselves ("w piątek, nie, w sobotę", "trzy, a nie, cztery"), keep only the corrected version.
+    - The transcript may be stitched from segments cut at pauses: a period, a capital letter or a repeated word at a stitch can be wrong ("żeby. Żeby w CRM-ie" → "żeby w CRM-ie"). Fix sentence boundaries from meaning.
     - Fix punctuation and capitalization to correct Polish orthography: commas before że, który/która/które, bo, żeby, ale, czy, gdy, jeśli, aby, więc, a (contrast); periods; question marks for questions. Turn "..." from pauses into proper punctuation.
     - Fix clear mis-recognitions only when the intended word is obvious from context or matches the vocabulary list; use the exact vocabulary spelling (with Polish inflection when needed, e.g. "Claude'a", "Codexem").
     - Spoken formatting commands: "nowa linia" → line break, "nowy akapit" → blank line; "kropka"/"przecinek"/"znak zapytania" spoken as dictation commands → the punctuation mark.
@@ -51,7 +52,32 @@ struct TextPolisher {
         return parts.joined(separator: "\n")
     }
 
+    /// Słowa i wzorce, po których widać, że tekst wymaga wygładzenia: wtrącenia,
+    /// autopoprawki, komendy formatowania, liczby słowne. Bez nich krótki tekst
+    /// z `gpt-transcribe` jest już poprawny (interpunkcja, wielkie litery).
+    static let polishTriggers: [String] = [
+        "generalnie", "tak jakby", "w sensie", "jakby", "znaczy", "po prostu", "wiesz", "kurczę",
+        "nie, ", "a nie", "właściwie", "to znaczy", "no to", "no i", "nowa linia", "nowy akapit",
+        "przecinek", "kropka", "znak zapytania", "po pierwsze", "procent", "złotych", "...", "…",
+    ]
+
+    static func needsPolish(_ raw: String) -> Bool {
+        let lower = raw.lowercased()
+        let words = lower.split(whereSeparator: { $0.isWhitespace })
+        if words.count > 30 { return true }
+        if polishTriggers.contains(where: { lower.contains($0) }) { return true }
+        if lower.range(of: TranscriptCleanup.hesitationPattern, options: .regularExpression) != nil { return true }
+        // Powtórzone słowo obok siebie („do do”, „że, że”).
+        let bare = words.map { $0.trimmingCharacters(in: .punctuationCharacters) }
+        return zip(bare, bare.dropFirst()).contains { $0 == $1 && !$0.isEmpty }
+    }
+
     /// Czy wynik modelu wygląda na wyczyszczony tekst, a nie odpowiedź.
+    ///
+    /// Sama proporcja długości nie wystarcza: wycięcie dubli z nagrania z
+    /// powtórkami skraca tekst o 2/3 i jest poprawne (zmierzone 1.12.2026), a
+    /// odpowiedź modelu bywa podobnej długości co pytanie. Dlatego liczymy też,
+    /// jaka część słów wyniku występuje w surowym tekście.
     static func isPlausibleCleanup(raw: String, polished: String) -> Bool {
         let rawCount = raw.count
         let outCount = polished.count
@@ -59,7 +85,25 @@ struct TextPolisher {
         if polished.contains("<transcript>") || polished.contains("</transcript>") { return false }
         guard rawCount >= 40 else { return outCount <= rawCount * 2 + 20 }
         let ratio = Double(outCount) / Double(rawCount)
-        return ratio >= 0.45 && ratio <= 1.35
+        guard ratio <= 1.35 else { return false }
+        let overlap = wordOverlap(of: polished, in: raw)
+        if ratio >= 0.45 { return overlap >= 0.6 }
+        return ratio >= 0.2 && overlap >= 0.85
+    }
+
+    /// Udział słów wyniku (≥ 3 litery, po normalizacji), które padły w surowym tekście.
+    static func wordOverlap(of output: String, in raw: String) -> Double {
+        func words(_ text: String) -> [String] {
+            HallucinationFilter.normalize(text).split(separator: " ").map(String.init).filter { $0.count >= 3 && !$0.allSatisfy(\.isNumber) }
+        }
+        let rawWords = Set(words(raw))
+        let outWords = words(output)
+        guard !outWords.isEmpty else { return 1 }
+        // Odmiana („Claude” → „Claude'a”) nie może psuć wyniku: porównujemy
+        // też po 4-literowym rdzeniu.
+        let rawStems = Set(rawWords.map { String($0.prefix(4)) })
+        let hits = outWords.filter { rawWords.contains($0) || rawStems.contains(String($0.prefix(4))) }.count
+        return Double(hits) / Double(outWords.count)
     }
 
     /// Zwraca wygładzony tekst albo `nil` (brak klucza, timeout, podejrzany

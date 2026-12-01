@@ -13,7 +13,7 @@ import AppKit
 /// to samo, więc mieszkają razem w Przeglądzie jako jeden panel.
 
 enum VFPage: String, CaseIterable, Identifiable {
-    case dashboard, history, room, vocabulary, settings
+    case dashboard, history, assistant, room, vocabulary, settings
 
     var id: String { rawValue }
 
@@ -21,6 +21,7 @@ enum VFPage: String, CaseIterable, Identifiable {
         switch self {
         case .dashboard: "Przegląd"
         case .history: "Historia"
+        case .assistant: "Asystent"
         case .room: "Pokój"
         case .vocabulary: "Słownik"
         case .settings: "Ustawienia"
@@ -31,6 +32,7 @@ enum VFPage: String, CaseIterable, Identifiable {
         switch self {
         case .dashboard: "mic"
         case .history: "clock.arrow.circlepath"
+        case .assistant: "sparkles"
         case .room: "person.2"
         case .vocabulary: "character.book.closed"
         case .settings: "gearshape"
@@ -73,6 +75,8 @@ final class AppUIModel: ObservableObject {
 struct MainView: View {
     @ObservedObject var model: AppUIModel
     @ObservedObject var settingsModel: SettingsModel
+    var assistantModel: AssistantModel?
+    var openAssistant: () -> Void = {}
 
     @State private var page: VFPage = .dashboard
 
@@ -171,6 +175,10 @@ struct MainView: View {
             DashboardPage(model: model)
         case .history:
             HistoryPage(model: model)
+        case .assistant:
+            if let assistantModel {
+                AssistantPage(model: assistantModel, open: openAssistant)
+            }
         case .room:
             VFPageHeader(
                 title: "Pokój",

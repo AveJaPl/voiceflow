@@ -43,7 +43,9 @@ enum FlowSettings {
     /// Sonnet 5.5 domyślnie: na dyktowaniach Wojtka wycinał „generalnie/tak jakby”
     /// i poprawiał przesłyszenia lepiej niż Haiku (2,3 s vs 1,4 s mediany na
     /// całym tekście; kawałki wygładzane w tle chowają tę różnicę).
-    static var polishModel: String { string(Key.polishModel, default: "claude-sonnet-5-5") }
+    static var polishModel: String {
+        ProcessInfo.processInfo.environment["VOICEFLOW_POLISH_MODEL"] ?? string(Key.polishModel, default: "claude-sonnet-5-5")
+    }
 
     /// „Enter” / „wyślij” na końcu dyktowania naciska Return po wklejeniu.
     static var pressEnterCommand: Bool { bool(Key.pressEnterCommand, default: true) }
@@ -66,7 +68,10 @@ enum FlowSettings {
 
     static var assistantEnabled: Bool { bool(Key.assistantEnabled, default: true) }
     static var assistantModel: String { string(Key.assistantModel, default: "claude-haiku-5-5") }
-    static var assistantSpeaks: Bool { bool(Key.assistantSpeaks, default: true) }
+    /// `VOICEFLOW_ASSISTANT_SILENT=1` — pomiar asystenta z testów bez dźwięku
+    /// i bez zapisu do historii użytkownika.
+    static var isSilentTestRun: Bool { ProcessInfo.processInfo.environment["VOICEFLOW_ASSISTANT_SILENT"] == "1" }
+    static var assistantSpeaks: Bool { !isSilentTestRun && bool(Key.assistantSpeaks, default: true) }
     /// 0 = brak osobnego skrótu (asystent tylko po frazie „voice command” albo z menu).
     static var assistantHotkeyKeyCode: Int { defaults.integer(forKey: Key.assistantHotkeyKeyCode) }
     static var codexModel: String { string(Key.codexModel, default: "gpt-6.1-sol") }

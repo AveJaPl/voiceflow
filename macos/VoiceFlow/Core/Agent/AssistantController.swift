@@ -201,6 +201,8 @@ final class AssistantController {
         } else if decision?.intent == .computerTask {
             await runComputerTask(command, appName: appName, selection: selection, speakAck: true)
         } else {
+            // Wyszukiwanie trwa kilka sekund — mówimy od razu, że słyszymy.
+            if decision?.intent == .webQuestion, FlowSettings.assistantSpeaks { speech.speak("Już sprawdzam.") }
             await converse(command, appName: appName, selection: selection, allowWebSearch: decision?.intent != .knowledgeQuestion)
         }
         guard !Task.isCancelled else { return }
@@ -337,7 +339,6 @@ final class AssistantController {
     static let computerTaskTool: AnthropicClient.Block = [
         "name": "computer_task",
         "description": "Hand a task to Codex, an agent that controls this Mac: clicking and typing in any app, the user's logged-in Chrome (Gmail, CRM, calendars, web apps), files, terminal. Use for anything that needs more than opening an app or URL. It takes from several seconds to a few minutes. Pass a complete, self-contained instruction in Polish.",
-        "strict": true,
         "input_schema": [
             "type": "object",
             "properties": ["instruction": ["type": "string", "description": "What Codex should do, with all details from the conversation."]],
@@ -427,6 +428,7 @@ final class AssistantController {
     // MARK: - Historia na dysku
 
     private func record(request: String, route: String) {
+        guard !FlowSettings.isSilentTestRun else { return }
         let turn = AssistantTurn(request: request, reply: model.replyText, route: route,
                                  seconds: Date().timeIntervalSince(turnStarted))
         model.history.insert(turn, at: 0)

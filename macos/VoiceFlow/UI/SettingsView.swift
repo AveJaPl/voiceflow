@@ -299,8 +299,7 @@ final class SettingsModel: ObservableObject {
         self.language = defaults.string(forKey: SettingsKeys.language)
             .flatMap(DictationLanguage.init(rawValue:)) ?? .automatic
         self.whisperModel = WhisperModelChoice.current(defaults)
-        self.speechEngine = defaults.string(forKey: SettingsKeys.speechEngine)
-            .flatMap(SpeechEngineChoice.init(rawValue:)) ?? .whisper
+        self.speechEngine = SpeechEngineChoice.current(defaults)
         self.customVocabulary = defaults.stringArray(forKey: SettingsKeys.customVocabulary) ?? []
         self.discordPresenceEnabled = defaults.bool(forKey: SettingsKeys.discordPresenceEnabled)
         self.discordPresenceClientID = defaults.string(forKey: SettingsKeys.discordPresenceClientID) ?? ""
@@ -320,13 +319,14 @@ final class SettingsModel: ObservableObject {
 
 /// Kategorie ustawień — jedna lista po lewej zamiast jednego długiego zwoju.
 enum SettingsCategory: String, CaseIterable, Identifiable, Hashable {
-    case dictation, insertion, audio, vocabulary, room, account, advanced
+    case dictation, flow, insertion, audio, vocabulary, room, account, advanced
 
     var id: String { rawValue }
 
     var title: String {
         switch self {
         case .dictation: "Dyktowanie"
+        case .flow: "Flow i asystent"
         case .insertion: "Wstawianie tekstu"
         case .audio: "Dźwięk"
         case .vocabulary: "Słownik"
@@ -339,6 +339,7 @@ enum SettingsCategory: String, CaseIterable, Identifiable, Hashable {
     var subtitle: String {
         switch self {
         case .dictation: "Skrót, silnik rozpoznawania, model i język."
+        case .flow: "Transkrypcja w chmurze, wygładzanie, mikrofon, asystent głosowy i klucze API."
         case .insertion: "Jak podyktowany tekst trafia do aktywnego okna."
         case .audio: "Przyciszanie tła, izolacja mikrofonu i Discord."
         case .vocabulary: "Nazwy własne, których silnik ma nie przekręcać."
@@ -351,6 +352,7 @@ enum SettingsCategory: String, CaseIterable, Identifiable, Hashable {
     var icon: String {
         switch self {
         case .dictation: "mic"
+        case .flow: "sparkles"
         case .insertion: "text.cursor"
         case .audio: "speaker.wave.2"
         case .vocabulary: "character.book.closed"
@@ -416,6 +418,7 @@ struct SettingsView: View {
     private var sections: some View {
         switch category {
         case .dictation: dictationSections
+        case .flow: FlowSettingsSections(model: model)
         case .insertion: insertionSections
         case .audio: audioSections
         case .vocabulary: vocabularySections
@@ -534,7 +537,7 @@ struct SettingsView: View {
                 options: DictationLanguage.allCases.map { (value: $0, label: $0.label) },
                 selection: $model.language
             )
-            VFHint("Whisper wybiera język automatycznie albo używa wybranego polskiego lub angielskiego. Zmiana działa od następnej wypowiedzi.")
+            VFHint("„Automatycznie” to polski z angielskimi wtrąceniami: chmura dostaje oba języki, a lokalny whisper liczy po polsku (zgadywanie języka dawało rosyjski na zaszumionym nagraniu). Zmiana działa od następnej wypowiedzi.")
         }
     }
 

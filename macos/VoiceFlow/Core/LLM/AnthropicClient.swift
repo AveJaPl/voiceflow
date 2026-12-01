@@ -67,9 +67,10 @@ struct AnthropicClient {
             "messages": messages,
         ]
         if let effort { body["output_config"] = ["effort": effort] }
-        if !tools.isEmpty || stream {
-            // Asystent: myślenie zostawiamy modelowi (adaptive), sterujemy effortem.
-        } else if model.contains("haiku") {
+        // Głos i krótkie zadania: bez myślenia, bo każda sekunda do
+        // pierwszego słowa jest słyszalna (Haiku z myśleniem i narzędziami:
+        // 3,6 s do pierwszego tokenu na prostym pytaniu, zmierzone 1.12.2026).
+        if model.contains("haiku") {
             body["thinking"] = ["type": "disabled"]
         } else if model.contains("sonnet") {
             // Sonnet 5.5 odrzuca `disabled`; `between_tools` wyłącza myślenie

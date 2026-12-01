@@ -6,13 +6,14 @@ import CoreAudio
 /// Proste akcje systemowe, które asystent wykonuje sam, bez Codexa: ułamek
 /// sekundy zamiast kilku sekund startu agenta.
 enum LocalActions {
-    /// Definicje narzędzi dla Claude (Messages API, `strict`).
+    /// Definicje narzędzi dla Claude (Messages API). Bez `strict`: zmierzone
+    /// 1.12.2026 — kompilacja gramatyki dokładała 1–2 s do pierwszego słowa
+    /// odpowiedzi. Wejścia są proste i walidowane w `run`.
     static var toolDefinitions: [[String: Any]] {
         [
             [
                 "name": "open_application",
                 "description": "Open or bring to front a macOS application by its name, e.g. Safari, Chrome, Mail, Slack, Spotify, T3 Code, Finder.",
-                "strict": true,
                 "input_schema": [
                     "type": "object",
                     "properties": ["name": ["type": "string", "description": "Application name as shown in /Applications."]],
@@ -22,7 +23,6 @@ enum LocalActions {
             [
                 "name": "open_url",
                 "description": "Open a web address in the default browser. Use for 'otwórz stronę …' or when the user asks to show a website.",
-                "strict": true,
                 "input_schema": [
                     "type": "object",
                     "properties": ["url": ["type": "string", "description": "Full https URL."]],
@@ -32,7 +32,6 @@ enum LocalActions {
             [
                 "name": "media_control",
                 "description": "Control music/media playback: play_pause, next, previous.",
-                "strict": true,
                 "input_schema": [
                     "type": "object",
                     "properties": ["action": ["type": "string", "enum": ["play_pause", "next", "previous"]]],
@@ -42,7 +41,6 @@ enum LocalActions {
             [
                 "name": "set_volume",
                 "description": "Set the system output volume in percent (0-100).",
-                "strict": true,
                 "input_schema": [
                     "type": "object",
                     "properties": ["percent": ["type": "integer", "description": "0-100"]],

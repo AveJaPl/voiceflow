@@ -239,7 +239,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     @objc private func showMainWindow() {
         if mainWindow == nil {
-            let root = MainView(model: uiModel, settingsModel: settingsModel)
+            let root = MainView(model: uiModel, settingsModel: settingsModel, assistantModel: assistant.model,
+                                openAssistant: { [weak self] in self?.assistant.open() })
             let window = NSWindow(
                 contentRect: NSRect(x: 0, y: 0, width: 1180, height: 760),
                 styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],

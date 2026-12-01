@@ -19,6 +19,7 @@ struct FlowSettingsSections: View {
     @AppStorage(FlowSettings.Key.codexEffort) private var codexEffort = "low"
     @AppStorage(FlowSettings.Key.jevEnabled) private var jevEnabled = true
     @AppStorage(FlowSettings.Key.assistantHotkeyKeyCode) private var assistantHotkey = 0
+    @State private var voices: [(id: String, name: String)] = []
 
     var body: some View {
         VFSection(title: "Silnik rozpoznawania", subtitle: "Flow to najdokładniejsza i najszybsza droga; lokalny whisper zostaje zabezpieczeniem.") {
@@ -100,13 +101,43 @@ struct FlowSettingsSections: View {
                 ],
                 selection: $voiceProvider
             )
-            VFTextField(placeholder: "ID głosu ElevenLabs (puste = domyślny)", text: $voiceID)
+            if voices.isEmpty {
+                VFTextField(placeholder: "ID głosu ElevenLabs (puste = Melania PL)", text: $voiceID)
+            } else {
+                VFRow(title: "Głos ElevenLabs", subtitle: "Polskie głosy z Twojego konta.") {
+                    Picker("", selection: $voiceID) {
+                        Text("Domyślny (Melania PL)").tag("")
+                        ForEach(voices, id: \.id) { voice in Text(voice.name).tag(voice.id) }
+                    }
+                    .labelsHidden()
+                    .frame(width: 260)
+                }
+            }
         }
+        .task { voices = await Self.polishVoices() }
 
         VFSection(title: "Klucze API", subtitle: "Trzymane w Keychainie tej aplikacji, nigdy w plikach ustawień.") {
             ForEach(APIProvider.allCases) { provider in
                 APIKeyRow(provider: provider)
             }
+        }
+    }
+}
+
+extension FlowSettingsSections {
+    /// Polskie głosy z konta ElevenLabs (lista do wyboru w Ustawieniach).
+    static func polishVoices() async -> [(id: String, name: String)] {
+        guard let key = APIKeys.shared.key(.elevenLabs) else { return [] }
+        var request = URLRequest(url: URL(string: "https://api.elevenlabs.io/v1/voices")!)
+        request.setValue(key, forHTTPHeaderField: "xi-api-key")
+        request.timeoutInterval = 10
+        guard let (data, _) = try? await URLSession.shared.data(for: request),
+              let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let list = object["voices"] as? [[String: Any]] else { return [] }
+        return list.compactMap { voice in
+            guard let id = voice["voice_id"] as? String, let name = voice["name"] as? String,
+                  ((voice["labels"] as? [String: Any])?["language"] as? String) == "pl" else { return nil }
+            return (id, name)
         }
     }
 }

@@ -204,17 +204,21 @@ private struct AssistantCard: View {
                         .foregroundStyle(PillStyle.secondary)
                         .lineLimit(2)
                 }
-                ScrollViewReader { proxy in
-                    ScrollView {
-                        Text(assistant.replyText.isEmpty ? placeholder : assistant.replyText)
-                            .font(.system(size: 13.5))
-                            .foregroundStyle(assistant.replyText.isEmpty ? PillStyle.tertiary : .white)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .textSelection(.enabled)
-                            .id("reply")
+                if !assistant.replyText.isEmpty {
+                    ScrollViewReader { proxy in
+                        ScrollView {
+                            Text(assistant.replyText)
+                                .font(.system(size: 13.5))
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .textSelection(.enabled)
+                                .id("reply")
+                        }
+                        .onChange(of: assistant.replyText) { _, _ in proxy.scrollTo("reply", anchor: .bottom) }
                     }
-                    .onChange(of: assistant.replyText) { _, _ in proxy.scrollTo("reply", anchor: .bottom) }
+                } else if assistant.status == .listening {
+                    Text(placeholder).font(.system(size: 12)).foregroundStyle(PillStyle.tertiary)
                 }
+                Spacer(minLength: 0)
                 footer
             }
         }

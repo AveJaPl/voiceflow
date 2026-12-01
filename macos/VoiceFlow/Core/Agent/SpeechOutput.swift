@@ -4,7 +4,14 @@ import Foundation
 enum SpeechVoiceProvider: String, CaseIterable { case elevenLabs, openAI, system }
 
 @MainActor final class SpeechOutput: NSObject, AVSpeechSynthesizerDelegate {
-    static let defaultElevenLabsVoiceID = "pNInz6obpgDQGcFmaJgB"
+    /// „Melania PL” z biblioteki ElevenLabs — natywny polski głos (angielskie
+    /// głosy premade czytają polski z akcentem). Na koncie bez tego głosu API
+    /// zwróci błąd, a łańcuch przejdzie na OpenAI/system.
+    static let defaultElevenLabsVoiceID = "ITNQJp1lNjWbRXyrydj4"
+    /// Krótkie stałe frazy („Już sprawdzam.”) syntezujemy raz i odtwarzamy z
+    /// pamięci — potwierdzenie ma zabrzmieć od razu, bez rundy do API.
+    private var phraseCache: [String: Data] = [:]
+    private static let cacheableLength = 40
     private let elevenLabsKey: () -> String?
     private let openAIKey: () -> String?
     private let voiceID: () -> String
@@ -122,7 +129,14 @@ enum SpeechVoiceProvider: String, CaseIterable { case elevenLabs, openAI, system
         let text = sentences.removeFirst()
         let id = UUID()
         let token = generation
+        let cacheKey = "\(preferred().rawValue)|\(voiceID())|\(text)"
+        let cached = text.count <= Self.cacheableLength ? phraseCache[cacheKey] : nil
         let stream = AsyncThrowingStream<Data, Error> { continuation in
+            if let cached {
+                continuation.yield(cached)
+                continuation.finish()
+                return
+            }
             producers[id] = Task { [weak self] in
                 guard let self else { continuation.finish(); return }
                 let order: [SpeechVoiceProvider]
@@ -153,11 +167,13 @@ enum SpeechVoiceProvider: String, CaseIterable { case elevenLabs, openAI, system
                         }
                         var chunk = Data()
                         var emitted = false
+                        var whole = text.count <= Self.cacheableLength ? Data() : nil
                         do {
                             for try await byte in bytes {
                                 try Task.checkCancellation()
                                 guard token == generation else { throw CancellationError() }
                                 chunk.append(byte)
+                                whole?.append(byte)
                                 if chunk.count >= 4_800 {
                                     continuation.yield(chunk); chunk.removeAll(keepingCapacity: true); emitted = true; emittedAny = true
                                 }
@@ -165,6 +181,7 @@ enum SpeechVoiceProvider: String, CaseIterable { case elevenLabs, openAI, system
                             guard chunk.count % 2 == 0 else { throw URLError(.cannotDecodeContentData) }
                             if !chunk.isEmpty { continuation.yield(chunk); emitted = true; emittedAny = true }
                             guard emitted else { throw URLError(.zeroByteResource) }
+                            if let whole, whole.count % 2 == 0 { phraseCache[cacheKey] = whole }
                             continuation.finish(); return
                         } catch {
                             // Po awarii częściowego strumienia następny dostawca zaczyna zdanie od początku.

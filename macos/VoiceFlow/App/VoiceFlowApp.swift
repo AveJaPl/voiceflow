@@ -88,6 +88,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // Klucze API PRZED wyborem silnika — od klucza OpenAI zależy, czy
         // domyślny jest tryb Flow.
         APIKeys.shared.importFromDefaultsIfNeeded()
+        APIKeys.shared.persistEnvironmentKeysIfNeeded()
         if CommandLine.arguments.contains("--pill-demo") {
             runPillDemo()
             return
@@ -188,13 +189,29 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     model.liveText = words.prefix(shown).joined(separator: " ")
                     if model.phase == .listening { model.phase = .transcribing }
                 }
-            case ..<11:
+            case ..<10.5:
                 model.audioLevel = 0
+                model.finalizingDetail = "Przepisuję"
                 if model.phase != .finalizing { model.phase = .finalizing }
-            case ..<15:
-                if model.phase != .result {
-                    model.resultText = words.joined(separator: " ") + "."
-                    model.phase = .result
+            case ..<12:
+                model.finalizingDetail = "Wygładzam"
+            case ..<13:
+                if model.phase != .inserted { model.phase = .inserted }
+            case ..<20:
+                let assistant = self.assistant.model
+                model.assistant = assistant
+                if model.phase != .assistant {
+                    assistant.isActive = true
+                    assistant.userText = "Sprawdź w Gmailu, czy Robert odpisał w sprawie oferty, i streść mi to."
+                    assistant.executor = "Codex · gpt-6.1-sol"
+                    model.phase = .assistant
+                }
+                switch seconds {
+                case ..<14.5: assistant.status = .thinking
+                case ..<16.5: assistant.status = .working("Chrome: navigate")
+                default:
+                    assistant.status = .speaking
+                    assistant.replyText = "Robert odpisał wczoraj o 18:40. Akceptuje ofertę, ale prosi o przesunięcie startu na 15 stycznia i pyta o fakturę w dwóch ratach."
                 }
             default:
                 timer.invalidate()

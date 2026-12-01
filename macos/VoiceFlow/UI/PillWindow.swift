@@ -68,13 +68,23 @@ final class PillWindowController: NSObject {
     /// na sekundę. Teraz tekst rośnie i zawija się PŁYNNIE wewnątrz stałej
     /// ramki (SwiftUI samo animuje layout tekstu), a okno zmienia rozmiar
     /// tylko przy przejściu między fazami — realnie rzadko, nie co słowo.
-    private static func targetSize(for phase: PillPhase) -> NSSize {
+    private static func targetSize(for phase: PillPhase, assistantReplyLength: Int = 0) -> NSSize {
         switch phase {
         case .result: NSSize(width: 380, height: 176)
         case .error: NSSize(width: 360, height: 92)
-        case .assistant: NSSize(width: 460, height: 236)
+        case .assistant:
+            // Trzy stałe wysokości zamiast mierzenia treści co token: karta
+            // rośnie najwyżej dwa razy na odpowiedź i nie skacze w trakcie.
+            NSSize(width: 460, height: assistantReplyLength == 0 ? 118 : assistantReplyLength < 160 ? 176 : 248)
         default: NSSize(width: 196, height: 44)
         }
+    }
+
+    private var assistantReplyBucket = 0
+    private var assistantCancellable: AnyCancellable?
+
+    private func currentSize() -> NSSize {
+        Self.targetSize(for: model.phase, assistantReplyLength: assistantReplyBucket)
     }
 
     init(model: PillViewModel = PillViewModel(), defaults: UserDefaults = .standard) {
@@ -100,8 +110,13 @@ final class PillWindowController: NSObject {
             .removeDuplicates()
             .receive(on: DispatchQueue.main)
             .sink { [weak self] phase in
-                self?.resize(to: Self.targetSize(for: phase))
+                guard let self else { return }
+                resize(to: Self.targetSize(for: phase, assistantReplyLength: assistantReplyBucket))
             }
+            .store(in: &cancellables)
+        model.$assistant
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] assistant in MainActor.assumeIsolated { self?.observeAssistant(assistant) } }
             .store(in: &cancellables)
 
         NotificationCenter.default.addObserver(
@@ -111,6 +126,20 @@ final class PillWindowController: NSObject {
 
     deinit {
         NotificationCenter.default.removeObserver(self)
+    }
+
+    /// Długość odpowiedzi asystenta w trzech przedziałach — zmiana przedziału
+    /// zmienia wysokość karty.
+    @MainActor private func observeAssistant(_ assistant: AssistantModel?) {
+        assistantCancellable = assistant?.$replyText
+            .map { $0.isEmpty ? 0 : $0.count < 160 ? 1 : 200 }
+            .removeDuplicates()
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] bucket in
+                guard let self else { return }
+                assistantReplyBucket = bucket
+                if model.phase == .assistant { resize(to: currentSize()) }
+            }
     }
 
     @objc private func windowDidMove() {
@@ -124,7 +153,7 @@ final class PillWindowController: NSObject {
     }
 
     func show() {
-        resize(to: Self.targetSize(for: model.phase), animated: false)
+        resize(to: currentSize(), animated: false)
         panel.orderFrontRegardless() // NIGDY makeKeyAndOrderFront — to by aktywowało panel
     }
 

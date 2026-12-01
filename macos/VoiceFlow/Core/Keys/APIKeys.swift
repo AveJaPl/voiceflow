@@ -96,6 +96,20 @@ final class APIKeys {
         NotificationCenter.default.post(name: Self.didChange, object: nil)
     }
 
+    /// Klucze podane w środowisku przy uruchomieniu (np. pierwszy start z
+    /// terminala) zapisujemy do Keychaina aplikacji, żeby kolejne starty z
+    /// Findera/logowania też je miały. Nigdy pod XCTest — tam środowisko jest
+    /// tymczasowe, a podpis aplikacji-hosta inny niż wydania.
+    func persistEnvironmentKeysIfNeeded() {
+        guard ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil else { return }
+        for provider in APIProvider.allCases {
+            guard provider.store.loadToken() == nil,
+                  let value = ProcessInfo.processInfo.environment[provider.environmentVariable], !value.isEmpty else { continue }
+            set(value, for: provider)
+            DebugLog.write("Keys", "klucz \(provider.rawValue) ze środowiska zapisany w Keychainie (\(value.count) znaków)")
+        }
+    }
+
     /// Jednorazowy import z `defaults` (patrz `APIProvider.importDefaultsKey`).
     /// Wołane przy starcie aplikacji. Wartość znika z plisty od razu.
     func importFromDefaultsIfNeeded(_ defaults: UserDefaults = .standard) {

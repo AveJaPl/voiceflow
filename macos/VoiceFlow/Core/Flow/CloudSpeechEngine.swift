@@ -43,6 +43,8 @@ final class CloudSpeechEngine: SpeechEngine {
     private var groupStartSample = 0
     private var contextPrompt = ""
     private var appName = ""
+    /// Wypowiedź idzie do asystenta — wygładzanie tylko by ją opóźniło.
+    private var skipPolish = false
 
     /// Grupa kawałków: surowy tekst i to, co trafi do aplikacji.
     struct Group {
@@ -95,6 +97,11 @@ final class CloudSpeechEngine: SpeechEngine {
         }
     }
 
+    /// Wołane przez `SessionController` zaraz po `beginUtterance()`.
+    func setSkipPolishForCurrentUtterance(_ skip: Bool) {
+        queue.async { [weak self] in self?.skipPolish = skip }
+    }
+
     func beginUtterance() {
         // Kontekst dla modelu: w jakiej aplikacji piszemy. Czytane na głównym
         // wątku (stąd woła SessionController), zanim cokolwiek trafi na kolejkę.
@@ -111,6 +118,7 @@ final class CloudSpeechEngine: SpeechEngine {
             groupStartSample = 0
             contextPrompt = prompt
             self.appName = appName
+            skipPolish = false
             isFeeding = true
         }
     }
@@ -226,13 +234,15 @@ final class CloudSpeechEngine: SpeechEngine {
         let pieces = raws.filter { !$0.isEmpty }
         let raw = pieces.joined(separator: " ")
         guard !raw.isEmpty else { return Group(raw: "", text: "", polished: true) }
-        guard FlowSettings.polishEnabled else { return Group(raw: raw, text: TranscriptCleanup.basic(raw), polished: false) }
+        let (app, skip) = queue.sync { (appName, skipPolish) }
+        guard FlowSettings.polishEnabled, !skip else {
+            return Group(raw: raw, text: TranscriptCleanup.basic(raw), polished: skip)
+        }
         // Jeden czysty kawałek z ASR nie potrzebuje LLM — oszczędza ~0,7 s.
         // Kilka kawałków zawsze: granice cięcia stawiają fałszywe kropki.
         guard pieces.count > 1 || TextPolisher.needsPolish(raw) else {
             return Group(raw: raw, text: TranscriptCleanup.basic(raw), polished: true)
         }
-        let app = queue.sync { appName }
         let vocabulary = (defaults.stringArray(forKey: SettingsKeys.customVocabulary) ?? []) + Self.builtInKeywords
         let polished = await polisher.polish(raw, context: .init(appName: app, vocabulary: vocabulary,
                                                                 precedingText: String(preceding.suffix(300))))

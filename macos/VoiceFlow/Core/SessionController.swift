@@ -336,6 +336,7 @@ final class SessionController {
             }
             try audioCapture.start()
             engine.beginUtterance()
+            (engine as? CloudSpeechEngine)?.setSkipPolishForCurrentUtterance(utteranceForAssistant)
             state = .listening
             room.reportStarted()
 

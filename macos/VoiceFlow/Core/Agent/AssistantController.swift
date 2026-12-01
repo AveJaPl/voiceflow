@@ -134,6 +134,9 @@ final class AssistantController {
         let appName = NSWorkspace.shared.frontmostApplication?.localizedName ?? ""
         activate()
         currentTask?.cancel()
+        // Nowe polecenie wygrywa z trwającym zadaniem Codexa — inaczej
+        // dostałoby „Zadanie już trwa”. Wątek Codexa zostaje do kontynuacji.
+        codex.cancel()
         speech.stop()
         idleCloseWork?.cancel()
         model.userText = command

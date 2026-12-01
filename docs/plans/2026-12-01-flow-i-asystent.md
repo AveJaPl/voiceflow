@@ -99,7 +99,7 @@ Asystent (`LiveAssistantTests`): pytanie z wiedzy 1,55 s do odpowiedzi, pogoda z
 przez Codexa 8,9 s; Codex otworzył Kalkulator przez computer-use (cua) i podał wynik w 38 s. `strict` w definicjach
 narzędzi dokładał 1–2 s (kompilacja gramatyki) — usunięty.
 
-Recenzja Codexa (gpt-6.1-sol): runda 1 — 9 realnych defektów, wszystkie poprawione w `00896bc`.
+Recenzja Codexa (gpt-6.1-sol), trzy rundy: runda 1 — 9 defektów (`00896bc`), runda 2 — 4 niedokończone, w tym izolacja Codexa od wyników wyszukiwania (`ff92498`), runda 3 — 1 defekt częściowego wstrzykiwania (poprawiony). Przy okazji znaleziony i naprawiony błąd: tekst po wyszukiwaniu przychodzi w `content_block_start` i ginął.
 
 Otwarte:
 - Notaryzacja: Apple zwraca 403 „required agreement is missing or has expired”. Właściciel konta musi zaakceptować

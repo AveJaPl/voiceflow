@@ -21,12 +21,12 @@ final class TextInjector: TextInjecting {
     /// Kasuje `deleteCount` znaków wstecz (backspace), potem wpisuje `insert`
     /// znak po znaku przez CGEvent unicode. Używane przy live typingu.
     func apply(_ plan: InjectionPlan) throws {
-        if plan.deleteCount > 0 {
-            try sendBackspaces(count: plan.deleteCount)
-        }
-        if !plan.insert.isEmpty {
-            try sendUnicodeString(plan.insert)
-        }
+        // Najpierw WSZYSTKIE zdarzenia, dopiero potem wysyłka. Błąd tworzenia
+        // zdarzenia w połowie planu (po skasowaniu, przed wpisaniem) zostawiał
+        // pole w stanie, którego nie zna ani `differ`, ani licznik wpisanych
+        // znaków (recenzja 1.12.2026).
+        let events = try Self.backspaceEvents(count: plan.deleteCount) + Self.unicodeEvents(plan.insert)
+        for event in events { event.post(tap: .cghidEventTap) }
     }
 
     /// Fallback dla pól poza zasięgiem AX/CGEvent (§7 pkt 3): kopiuje `text` do
@@ -49,33 +49,38 @@ final class TextInjector: TextInjecting {
 
     // MARK: - CGEvent
 
-    private func sendBackspaces(count: Int) throws {
+    private static func backspaceEvents(count: Int) throws -> [CGEvent] {
+        guard count > 0 else { return [] }
         let source = CGEventSource(stateID: .hidSystemState)
+        var events: [CGEvent] = []
+        events.reserveCapacity(count * 2)
         for _ in 0..<count {
-            guard let down = CGEvent(keyboardEventSource: source, virtualKey: Self.backspaceKeyCode, keyDown: true),
-                  let up = CGEvent(keyboardEventSource: source, virtualKey: Self.backspaceKeyCode, keyDown: false)
+            guard let down = CGEvent(keyboardEventSource: source, virtualKey: backspaceKeyCode, keyDown: true),
+                  let up = CGEvent(keyboardEventSource: source, virtualKey: backspaceKeyCode, keyDown: false)
             else { throw InjectorError.cgEventCreationFailed }
-            down.post(tap: .cghidEventTap)
-            up.post(tap: .cghidEventTap)
+            events += [down, up]
         }
+        return events
     }
 
-    private func sendUnicodeString(_ text: String) throws {
+    private static func unicodeEvents(_ text: String) throws -> [CGEvent] {
+        guard !text.isEmpty else { return [] }
         let source = CGEventSource(stateID: .hidSystemState)
         let utf16 = Array(text.utf16)
+        var events: [CGEvent] = []
         var offset = 0
         while offset < utf16.count {
-            let end = min(offset + Self.unicodeChunkSize, utf16.count)
+            let end = min(offset + unicodeChunkSize, utf16.count)
             let chunk = Array(utf16[offset..<end])
             guard let down = CGEvent(keyboardEventSource: source, virtualKey: 0, keyDown: true),
                   let up = CGEvent(keyboardEventSource: source, virtualKey: 0, keyDown: false)
             else { throw InjectorError.cgEventCreationFailed }
             down.keyboardSetUnicodeString(stringLength: chunk.count, unicodeString: chunk)
             up.keyboardSetUnicodeString(stringLength: chunk.count, unicodeString: chunk)
-            down.post(tap: .cghidEventTap)
-            up.post(tap: .cghidEventTap)
+            events += [down, up]
             offset = end
         }
+        return events
     }
 
     private func sendCommandV() throws {

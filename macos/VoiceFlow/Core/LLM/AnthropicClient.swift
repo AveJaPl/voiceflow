@@ -174,6 +174,12 @@ struct StreamAssembler {
             if type == "tool_use" || type == "server_tool_use", let name = block["name"] as? String {
                 return .toolStarted(name: name)
             }
+            // Tekst z cytatami po wyszukiwaniu przychodzi CAŁY w
+            // `content_block_start`, bez `text_delta` (zmierzone 1.12.2026:
+            // odpowiedź o pogodzie nie trafiała ani na kartę, ani do głosu).
+            if type == "text", let text = block["text"] as? String, !text.isEmpty {
+                return .textDelta(text)
+            }
         case "content_block_delta":
             guard let index = event["index"] as? Int, let delta = event["delta"] as? AnthropicClient.Block else { return nil }
             // Kopia lokalna zamiast `blocks[index]?[...] = blocks[index]?[...] + …`:

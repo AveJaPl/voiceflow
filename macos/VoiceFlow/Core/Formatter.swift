@@ -137,9 +137,14 @@ final class Formatter {
         return words.joined(separator: " ")
     }
 
+    /// Zlewa spacje i tabulatory, ale NIE nowe linie — wygładzanie zwraca
+    /// akapity i listy, które muszą dojść do aplikacji w tej postaci.
     private func collapseWhitespace(_ text: String) -> String {
-        let collapsed = text.replacingOccurrences(of: "\\s+", with: " ", options: .regularExpression)
-        return collapsed.trimmingCharacters(in: .whitespaces)
+        let collapsed = text
+            .replacingOccurrences(of: "[ \\t]+", with: " ", options: .regularExpression)
+            .replacingOccurrences(of: " *\n *", with: "\n", options: .regularExpression)
+            .replacingOccurrences(of: "\n{3,}", with: "\n\n", options: .regularExpression)
+        return collapsed.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     private func capitalizeFirstLetter(_ text: String) -> String {

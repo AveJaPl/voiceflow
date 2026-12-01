@@ -24,7 +24,7 @@ enum APIProvider: String, CaseIterable, Identifiable {
     var purpose: String {
         switch self {
         case .openAI: "Transkrypcja w chmurze (gpt-transcribe) i zapasowy głos asystenta."
-        case .anthropic: "Wygładzanie tekstu (Haiku) i mózg asystenta (Claude)."
+        case .anthropic: "Wygładzanie tekstu (Sonnet 5.5) i mózg asystenta (Claude)."
         case .elevenLabs: "Głos asystenta."
         case .typeSafe: "Szybki router intencji asystenta (Jev)."
         }

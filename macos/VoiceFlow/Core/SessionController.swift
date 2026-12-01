@@ -78,6 +78,10 @@ final class SessionController {
     /// jedna wypowiedź idzie do asystenta niezależnie od treści.
     var nextUtteranceForAssistant = false
     private var utteranceForAssistant = false
+    /// Ile znaków FAKTYCZNIE wpisaliśmy na żywo w tej wypowiedzi. `differ`
+    /// śledzi hipotezę, nie to, co dotarło do pola — po przełączeniu na
+    /// wstawianie na końcu te dwie wartości się rozjeżdżają.
+    private var liveTypedCount = 0
     /// Faza domykania widoczna w pillu: „Przepisuję” → „Wygładzam”.
     var onFinalizingDetail: ((String) -> Void)?
     private let polisher = TextPolisher()
@@ -319,6 +323,7 @@ final class SessionController {
         currentText = ""
         currentNoteID = nil
         rawTextAccumulator = ""
+        liveTypedCount = 0
         utteranceForAssistant = nextUtteranceForAssistant || (isAssistantConversationActive?() ?? false)
         nextUtteranceForAssistant = false
         // Wypowiedź do asystenta nie może wpisywać się na żywo do aplikacji.
@@ -438,9 +443,11 @@ final class SessionController {
                 roomReportedThisUtterance = true
                 room.reportCancelled()
             }
-            if currentInjectionMode == .liveTyping, !differ.displayedText.isEmpty {
-                // Hipotezy zdążyły trafić do pola — sprzątamy je.
-                try? injector.apply(InjectionPlan(deleteCount: differ.displayedText.count, insert: ""))
+            if liveTypedCount > 0 {
+                // Hipotezy zdążyły trafić do pola — kasujemy dokładnie tyle,
+                // ile wpisaliśmy, niezależnie od trybu na końcu.
+                try? injector.apply(InjectionPlan(deleteCount: liveTypedCount, insert: ""))
+                liveTypedCount = 0
                 differ.reset()
             }
             segmenter.reset()
@@ -663,13 +670,14 @@ final class SessionController {
         // Początek wypowiedzi wygląda na „voice command…”: przechodzimy na
         // wstawianie na końcu, ZANIM cokolwiek trafi do pola. Inaczej fraza
         // asystenta zostałaby wpisana (albo nadpisała zaznaczenie).
-        if FlowSettings.assistantEnabled, DictationCommands.mayBeAssistantPrefix(differ.displayedText) {
+        if FlowSettings.assistantEnabled, liveTypedCount == 0, DictationCommands.mayBeAssistantPrefix(differ.displayedText) {
             DebugLog.write("Inject", "początek jak fraza asystenta — wstrzymuję pisanie na żywo")
             currentInjectionMode = .clipboardFallback
             return
         }
         do {
             try injector.apply(plan)
+            liveTypedCount = differ.displayedText.count
             DebugLog.write("Inject", "live OK: delete=\(plan.deleteCount) insert=\"\(plan.insert)\"")
         } catch {
             log.error("Injection failed, przełączam na tryb schowka: \(error.localizedDescription, privacy: .public)")

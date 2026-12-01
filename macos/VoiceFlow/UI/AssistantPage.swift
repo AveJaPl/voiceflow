@@ -46,7 +46,7 @@ struct AssistantPage: View {
                     .font(VF.Font.body(12)).foregroundStyle(VF.Color.faint)
             } else {
                 VStack(alignment: .leading, spacing: VF.Space.x12) {
-                    ForEach(model.history.prefix(50)) { turn in
+                    ForEach(Array(model.history.prefix(50).enumerated()), id: \.element.id) { index, turn in
                         VStack(alignment: .leading, spacing: VF.Space.x4) {
                             HStack {
                                 Text(turn.request).font(VF.Font.body(13)).foregroundStyle(VF.Color.text).lineLimit(2)
@@ -59,7 +59,7 @@ struct AssistantPage: View {
                                     .lineLimit(4).textSelection(.enabled)
                             }
                         }
-                        Divider().overlay(VF.Color.border)
+                        if index < min(model.history.count, 50) - 1 { Divider().overlay(VF.Color.border) }
                     }
                 }
             }
@@ -87,7 +87,7 @@ struct AssistantPage: View {
     static func routeLabel(_ route: String) -> String {
         switch route {
         case AssistantIntent.computerTask.rawValue: "Codex"
-        case AssistantIntent.webQuestion.rawValue: "sieć"
+        case AssistantIntent.webQuestion.rawValue: "web"
         case AssistantIntent.knowledgeQuestion.rawValue: "wiedza"
         case AssistantIntent.quickAction.rawValue: "akcja"
         case AssistantIntent.editSelection.rawValue: "edycja"

@@ -14,6 +14,7 @@ final class TextInjector: TextInjecting {
 
     private static let backspaceKeyCode: CGKeyCode = 0x33
     private static let vKeyCode: CGKeyCode = 0x09
+    @MainActor private static let clipboard = ClipboardPaste(pasteboard: .general)
     /// `CGEvent.keyboardSetUnicodeString` ma niedokumentowany, ale sprawdzony
     /// w praktyce limit długości bufora na jedno wywołanie — tniemy na kawałki.
     private static let unicodeChunkSize = 20
@@ -31,20 +32,8 @@ final class TextInjector: TextInjecting {
 
     /// Fallback dla pól poza zasięgiem AX/CGEvent (§7 pkt 3): kopiuje `text` do
     /// schowka, wkleja ⌘V, po chwili przywraca poprzednią zawartość schowka.
-    func insertViaClipboard(_ text: String) throws {
-        let pasteboard = NSPasteboard.general
-        let previous = pasteboard.pasteboardItems?.first?.string(forType: .string)
-
-        pasteboard.clearContents()
-        pasteboard.setString(text, forType: .string)
-        try sendCommandV()
-
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) {
-            pasteboard.clearContents()
-            if let previous {
-                pasteboard.setString(previous, forType: .string)
-            }
-        }
+    @MainActor func insertViaClipboard(_ text: String) throws {
+        try Self.clipboard.insert(text) { try sendCommandV() }
     }
 
     // MARK: - CGEvent
@@ -88,6 +77,72 @@ final class TextInjector: TextInjecting {
             try CGEventKeyCombo.post(keyCode: Self.vKeyCode, flags: .maskCommand)
         } catch {
             throw InjectorError.cgEventCreationFailed
+        }
+    }
+}
+
+@MainActor
+final class ClipboardPaste {
+    enum ClipboardError: Error {
+        case cannotPreserveContents
+        case changedDuringSnapshot
+        case cannotWriteText
+    }
+
+    private let pasteboard: NSPasteboard
+    private var pendingRestore: (change: Int, items: [NSPasteboardItem])?
+
+    init(pasteboard: NSPasteboard) {
+        self.pasteboard = pasteboard
+    }
+
+    func insert(_ text: String, postPaste: () throws -> Void) throws {
+        let currentChange = pasteboard.changeCount
+        let original: [NSPasteboardItem]
+        if let pendingRestore, pendingRestore.change == currentChange {
+            // A second paste still borrows the clipboard from the same copy.
+            original = pendingRestore.items
+        } else {
+            original = try snapshot()
+        }
+        guard pasteboard.changeCount == currentChange else { throw ClipboardError.changedDuringSnapshot }
+
+        pasteboard.clearContents()
+        let wroteText = pasteboard.setString(text, forType: .string)
+        let pasteChange = pasteboard.changeCount
+        pendingRestore = (pasteChange, original)
+        do {
+            guard wroteText else { throw ClipboardError.cannotWriteText }
+            try postPaste()
+        } catch {
+            restore(after: pasteChange)
+            throw error
+        }
+
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { [weak self] in
+            self?.restore(after: pasteChange)
+        }
+    }
+
+    private func snapshot() throws -> [NSPasteboardItem] {
+        try (pasteboard.pasteboardItems ?? []).map { item in
+            let copy = NSPasteboardItem()
+            for type in item.types {
+                guard let data = item.data(forType: type), copy.setData(data, forType: type) else {
+                    throw ClipboardError.cannotPreserveContents
+                }
+            }
+            return copy
+        }
+    }
+
+    private func restore(after pasteChange: Int) {
+        guard let pendingRestore, pendingRestore.change == pasteChange else { return }
+        self.pendingRestore = nil
+        guard pasteboard.changeCount == pasteChange else { return }
+        pasteboard.clearContents()
+        if !pendingRestore.items.isEmpty {
+            pasteboard.writeObjects(pendingRestore.items)
         }
     }
 }

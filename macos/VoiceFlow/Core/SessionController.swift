@@ -731,6 +731,6 @@ final class SessionController {
 }
 
 protocol ClipboardInjecting {
-    func insertViaClipboard(_ text: String) throws
+    @MainActor func insertViaClipboard(_ text: String) throws
 }
 extension TextInjector: ClipboardInjecting {}

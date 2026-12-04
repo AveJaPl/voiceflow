@@ -1,7 +1,7 @@
 import Foundation
 
-/// Tryb bez trzymania: podwójne stuknięcie klawisza dyktowania ZOSTAWIA sesję
-/// otwartą (mów bez trzymania), a kolejne pojedyncze stuknięcie ją kończy.
+/// A short F5 tap latches immediately. Modifier shortcuts latch on a double
+/// tap. Another tap ends the session in either case.
 /// Zwykłe przytrzymanie działa jak zawsze — wciskasz, mówisz, puszczasz.
 ///
 /// Czysta maszyna stanów między `HotkeyMonitor` (surowe wciśnięcia/puszczenia)
@@ -67,7 +67,7 @@ final class DictationLatch {
         return alreadyStartedByHold ? .none : .begin
     }
 
-    func released(at now: TimeInterval) -> Action {
+    func released(at now: TimeInterval, latchOnSingleTap: Bool = false) -> Action {
         let started = pressedAt
         pressedAt = nil
         if suppressNextRelease {
@@ -80,7 +80,7 @@ final class DictationLatch {
             return .end
         }
         if now - started <= quickTapMaxSeconds {
-            if now - lastQuickTapReleaseAt <= doubleTapWindowSeconds {
+            if latchOnSingleTap || now - lastQuickTapReleaseAt <= doubleTapWindowSeconds {
                 isLatched = true
                 lastQuickTapReleaseAt = -.infinity
                 return .none

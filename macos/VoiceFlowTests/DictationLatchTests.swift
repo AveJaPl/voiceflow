@@ -5,6 +5,24 @@ import XCTest
 /// prawdziwej klawiatury i bez czekania.
 final class DictationLatchTests: XCTestCase {
 
+    func testF5TapStartsAndSecondTapFinishes() {
+        let latch = DictationLatch()
+        XCTAssertEqual(latch.pressed(at: 0), .begin)
+        XCTAssertEqual(latch.released(at: 0.1, latchOnSingleTap: true), .none)
+        XCTAssertTrue(latch.isLatched)
+        XCTAssertEqual(latch.pressed(at: 4), .none)
+        XCTAssertEqual(latch.released(at: 4.1, latchOnSingleTap: true), .end)
+        XCTAssertFalse(latch.isLatched)
+        XCTAssertEqual(latch.pressed(at: 5), .begin)
+    }
+
+    func testF5HoldStillFinishesOnRelease() {
+        let latch = DictationLatch()
+        XCTAssertEqual(latch.pressed(at: 0), .begin)
+        XCTAssertEqual(latch.released(at: 1.2, latchOnSingleTap: true), .end)
+        XCTAssertFalse(latch.isLatched)
+    }
+
     func testZwykleTrzymanieDzialaJakZawsze() {
         let latch = DictationLatch()
         XCTAssertEqual(latch.pressed(at: 0), .begin)

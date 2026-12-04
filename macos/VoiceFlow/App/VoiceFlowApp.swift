@@ -568,12 +568,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let code = FlowSettings.assistantHotkeyKeyCode
         guard code > 0, code != Int(settingsModel.mainHotkey.keyCode) else { return }
         let monitor = HotkeyMonitor(keyCode: CGKeyCode(code))
-        monitor.onPressed = { [weak self] in
+        monitor.onPressed = { [weak self] _ in
             guard let self, let session = sessionController else { return }
             session.nextUtteranceForAssistant = true
             session.beginUtterance()
         }
-        monitor.onReleased = { [weak self] in self?.finishUtteranceFromHotkey() }
+        monitor.onReleased = { [weak self] _ in self?.finishUtteranceFromHotkey() }
         if monitor.start() {
             DebugLog.write("Hotkey", "skrót asystenta: keyCode=\(code)")
             assistantHotkeyMonitor = monitor
@@ -598,12 +598,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 DebugLog.write("App", "Skrót zmieniony na keyCode=\(hotkey.keyCode)")
             }
             .store(in: &settingsCancellables)
-        // Zatrzask: podwójne stuknięcie = dyktowanie bez trzymania klawisza,
-        // kolejne stuknięcie kończy. Zwykłe przytrzymanie bez zmian.
         let latch = DictationLatch()
         dictationLatch = latch
-        monitor.onPressed = { [weak self] in
-            switch latch.pressed(at: CACurrentMediaTime()) {
+        monitor.onPressed = { [weak self] timestamp in
+            switch latch.pressed(at: timestamp) {
             case .begin:
                 self?.sessionController?.beginUtterance()
             case .end:
@@ -613,10 +611,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 break
             }
         }
-        monitor.onReleased = { [weak self] in
-            switch latch.released(at: CACurrentMediaTime()) {
+        monitor.onReleased = { [weak self] timestamp in
+            guard let self else { return }
+            switch latch.released(at: timestamp, latchOnSingleTap: settingsModel.mainHotkey == .f5) {
             case .end:
-                self?.finishUtteranceFromHotkey()
+                finishUtteranceFromHotkey()
             case .none:
                 if latch.isLatched {
                     DebugLog.write("Hotkey", "zatrzask: sesja zostaje otwarta — mów bez trzymania, stuknij aby zakończyć")
@@ -815,6 +814,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
         case .error(let reason):
             pillHideWorkItem?.cancel()
+            dictationLatch?.reset()
             pillController.model.phase = .error(reason: reason)
             pillController.show()
             schedulePillHide(after: 3.5)

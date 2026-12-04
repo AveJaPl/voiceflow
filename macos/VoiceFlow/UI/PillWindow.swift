@@ -23,9 +23,9 @@ final class PillPanel: NSPanel {
         hasShadow = false // cień daje SwiftUI (PillView), żeby nie dublować się z panelem
         level = .floating
         collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle]
-        // Przeciąganie za tło pilla (feedback Wojtka 2026-08-09) — bez modyfikatora,
-        // jak w każdym zwykłym oknie z paskiem tytułu, tylko że tu cała karta jest "paskiem".
-        isMovableByWindowBackground = true
+        // SwiftUI hosts controls and selectable text. Only explicit drag
+        // surfaces should move this non-activating panel.
+        isMovableByWindowBackground = false
         isReleasedWhenClosed = false
         ignoresMouseEvents = false
         animationBehavior = .none // własne animacje wjazdu robi PillView, panel się nie ma dublować
@@ -33,6 +33,23 @@ final class PillPanel: NSPanel {
 
     override var canBecomeKey: Bool { false }
     override var canBecomeMain: Bool { false }
+}
+
+struct PillDragArea: NSViewRepresentable {
+    func makeNSView(context: Context) -> NSView { DragView() }
+    func updateNSView(_ view: NSView, context: Context) {}
+
+    final class DragView: NSView {
+        override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+        override func resetCursorRects() {
+            addCursorRect(bounds, cursor: .openHand)
+        }
+
+        override func mouseDown(with event: NSEvent) {
+            window?.performDrag(with: event)
+        }
+    }
 }
 
 /// Właściciel cyklu życia panelu + pozycjonowania.

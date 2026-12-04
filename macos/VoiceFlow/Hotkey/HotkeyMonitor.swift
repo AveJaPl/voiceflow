@@ -33,8 +33,8 @@ final class HotkeyMonitor {
     /// (np. z Ustawień) działa bez restartu apki i bez zdejmowania tapa.
     var keyCode: CGKeyCode
 
-    var onPressed: (() -> Void)?
-    var onReleased: (() -> Void)?
+    var onPressed: ((TimeInterval) -> Void)?
+    var onReleased: ((TimeInterval) -> Void)?
     /// Fn+Z: jeden klik zaczyna dyktowanie, kolejny kończy — bez trzymania.
     /// Osobna, ODPORNA ścieżka obok gołego Fn: zwykłe `keyDown` litery z
     /// flagą Fn zawsze dochodzi, podczas gdy samo stuknięcie Fn bywa
@@ -232,6 +232,13 @@ final class HotkeyMonitor {
             return
         }
         guard eventKeyCode == Int64(keyCode) else { return }
+        if down {
+            // Leave shortcuts such as Shift+F5 to the foreground app and
+            // allow Fn+F5 on keyboards with media keys enabled.
+            let modifiers: CGEventFlags = [.maskCommand, .maskAlternate, .maskControl, .maskShift]
+            guard event.flags.intersection(modifiers).isEmpty,
+                  event.getIntegerValueField(.keyboardEventAutorepeat) == 0 else { return }
+        }
         setDown(down)
     }
 
@@ -272,7 +279,7 @@ final class HotkeyMonitor {
         // asynchronicznie na główną kolejkę — wykona się w następnej iteracji
         // pętli zdarzeń, już po powrocie z callbacku.
         if down {
-            DispatchQueue.main.async { [weak self] in self?.onPressed?() }
+            DispatchQueue.main.async { [weak self] in self?.onPressed?(now) }
             watchdogTimer = Timer.scheduledTimer(withTimeInterval: maxHoldDuration, repeats: false) { [weak self] _ in
                 guard let self, self.isDown else { return }
                 self.log.error("Bezpiecznik: klawisz \"wciśnięty\" dłużej niż \(self.maxHoldDuration, privacy: .public)s bez puszczenia — wymuszam zwolnienie")
@@ -280,7 +287,7 @@ final class HotkeyMonitor {
                 self.setDown(false)
             }
         } else {
-            DispatchQueue.main.async { [weak self] in self?.onReleased?() }
+            DispatchQueue.main.async { [weak self] in self?.onReleased?(now) }
         }
     }
 }

@@ -73,11 +73,7 @@ enum MainHotkey: String, CaseIterable, Identifiable {
     /// modyfikatora. keyCode i bit ZMIERZONE sondą 2026-08-09 (nie zgadywane),
     /// patrz Hotkey/HotkeyMonitor.swift.
     case fn
-    /// F5 — klawisz z symbolem mikrofonu na klawiaturach MacBooków. UWAGA:
-    /// żeby słał zwykłe `keyDown` F5, w Ustawieniach systemowych musi być
-    /// włączone „Używaj klawiszy F1, F2… jako standardowych" ALBO wciskany
-    /// razem z Fn; do tego skrót systemowego Dyktowania Apple trzeba
-    /// wyłączyć, inaczej podwójne stuknięcie odpala dyktowanie Apple.
+    /// F5 as a standard function key. A Mac can also map its dictation key to F5.
     case f5
     case rightOption
     case rightControl
@@ -106,7 +102,7 @@ enum MainHotkey: String, CaseIterable, Identifiable {
     var label: String {
         switch self {
         case .fn: "Fn / klawisz kuli ziemskiej (zalecane — jak Wispr Flow i Dyktowanie Apple)"
-        case .f5: "F5 / klawisz mikrofonu — wymaga „F1, F2… jako standardowe” i wyłączenia skrótu Dyktowania Apple"
+        case .f5: "F5 — stuknij, aby zacząć, i ponownie, aby skończyć"
         case .rightOption: "Prawy ⌥ — u Ciebie odpalał się samoistnie"
         case .rightControl: "Prawy ⌃ — może nie istnieć na Twojej klawiaturze"
         case .rightShift: "Prawy ⇧"
@@ -507,11 +503,14 @@ struct SettingsView: View {
 
     @ViewBuilder
     private var dictationSections: some View {
-        VFSection(title: "Skrót", subtitle: "Przytrzymaj wybrany klawisz i mów.") {
+        VFSection(title: "Skrót", subtitle: "Przytrzymaj wybrany klawisz i mów. F5 działa też na jedno stuknięcie.") {
             VFChoiceList(
                 options: MainHotkey.allCases.map { (value: $0, label: $0.label) },
                 selection: $model.mainHotkey
             )
+            if model.mainHotkey == .f5 {
+                VFHint("Jeśli klawisz mikrofonu uruchamia Dyktowanie Apple, użyj Fn + F5 albo włącz standardowe klawisze funkcyjne w ustawieniach macOS.")
+            }
             VFHint("Zmiana działa od razu, bez restartu aplikacji. Prawy ⌘ bywa tym samym klawiszem, którego prawa ręka używa do ⌘+Enter (np. wysyłka wiadomości w czatach) — stąd zalecany Fn.")
         }
 

@@ -97,6 +97,7 @@ private struct DictationCapsule: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(PillStyle.surface, in: Capsule())
         .overlay(Capsule().strokeBorder(PillStyle.stroke, lineWidth: 1))
+        .overlay(PillDragArea().accessibilityHidden(true))
         .animation(.easeOut(duration: 0.15), value: model.phase)
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(accessibilityText)
@@ -163,6 +164,8 @@ private struct ResultCard: View {
             VStack(alignment: .leading, spacing: 10) {
                 Label("Nie udało się wkleić. Tekst jest w schowku po kliknięciu.", systemImage: "doc.on.clipboard")
                     .font(.system(size: 11, weight: .medium)).foregroundStyle(PillStyle.secondary)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .overlay(PillDragArea().accessibilityHidden(true))
                 ScrollView {
                     Text(text).font(.system(size: 13)).frame(maxWidth: .infinity, alignment: .leading).textSelection(.enabled)
                 }
@@ -186,6 +189,7 @@ private struct ErrorCard: View {
                 Text(reason).font(.system(size: 12)).lineLimit(4).fixedSize(horizontal: false, vertical: true)
             }
         }
+        .overlay(PillDragArea().accessibilityHidden(true))
     }
 }
 
@@ -230,14 +234,18 @@ private struct AssistantCard: View {
 
     private var header: some View {
         HStack(spacing: 8) {
-            statusIcon.frame(width: 14, height: 14)
-            Text(assistant.status.label)
-                .font(.system(size: 12, weight: .semibold))
-                .lineLimit(1)
-            Spacer(minLength: 8)
-            if let executor = assistant.executor {
-                Text(executor).font(.system(size: 10, weight: .medium)).foregroundStyle(PillStyle.tertiary).lineLimit(1)
+            HStack(spacing: 8) {
+                statusIcon.frame(width: 14, height: 14)
+                Text(assistant.status.label)
+                    .font(.system(size: 12, weight: .semibold))
+                    .lineLimit(1)
+                Spacer(minLength: 8)
+                if let executor = assistant.executor {
+                    Text(executor).font(.system(size: 10, weight: .medium)).foregroundStyle(PillStyle.tertiary).lineLimit(1)
+                }
             }
+            .frame(minHeight: 18)
+            .overlay(PillDragArea().accessibilityHidden(true))
             Button {
                 NotificationCenter.default.post(name: .assistantCloseRequested, object: nil)
             } label: {

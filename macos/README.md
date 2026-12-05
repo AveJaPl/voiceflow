@@ -11,14 +11,14 @@ implemented on macOS yet.
 
 | | |
 |---|---|
-| **Hold-to-talk** | Hold a modifier (right ⌥ by default), speak, release. Configurable: Fn/Globe, either ⌃, ⇧, ⌘. There is no press-to-toggle mode here — the Linux one exists because GNOME cannot report key release; macOS can, so holding is the native fit. |
-| **Flow (cloud dictation)** | Default when an OpenAI key is set. OpenAI `gpt-transcribe` with your vocabulary as keyword hints and Polish+English as expected languages. Long dictation is cut at pauses and sent while you speak, so the wait after releasing the key stays around 0.5–2 s regardless of length. Groups closed by a long pause are cleaned by Claude Sonnet 5.5 (fillers like „yyy/generalnie/w sensie”, repeated words, self-corrections, punctuation, lists, numbers as digits). Any chunk that fails in the cloud is transcribed by local whisper. |
-| **Recognition (offline)** | whisper.cpp on-device for Polish (offline, no server), Apple's engine for English. Local-agreement partial commit, so text appears while you speak rather than after. |
+| **Hold-to-talk** | Hold the selected shortcut to record and release to paste. With F5 selected, a quick double tap keeps the same recording open. Tap again to finish. |
+| **Flow on Mac** | The default dictation engine runs Whisper locally, including vocabulary hints, live preview, punctuation and filler cleanup. A larger model finalizes successive sections in the background. The final paste includes all sections in order. |
+| **Flow in the cloud** | An optional engine sends audio to OpenAI. Optional Claude cleanup applies to this mode. If an OpenAI request fails, its audio is transcribed on the Mac. |
 | **Assistant** | Start a dictation with „voice command …” (or a dedicated hotkey, or the menu). Jev (TypeSafe) routes the request in ~0.3 s; Claude answers by voice (ElevenLabs, OpenAI TTS or system voice), searches the web, opens apps/URLs, controls media and volume, and hands computer tasks to Codex CLI (`codex exec`, your `~/.codex` config: computer use, Chrome, Gmail, CRM). The card stays open for follow-ups; „dzięki” or Esc ends it. With text selected, „voice command, przetłumacz to na angielski” replaces the selection. |
 | **Commands** | „…, naciśnij enter” at the end presses Return after pasting; „nowa linia”/„nowy akapit” format the text. |
 | **Microphone** | When the default input is a Bluetooth headset (AirPods record in call mode, 24 kHz), the built-in Mac microphone is used instead. Configurable. |
-| **Live typing** | Text goes into the focused window as you talk, via Accessibility. Applications that break under synthetic keystrokes (Electron, some IDEs) fall back to clipboard paste automatically, and the final pass always goes through the clipboard so the result is deterministic. |
-| **Overlay** | A non-activating capsule: recording dot and waveform while listening, „Przepisuję/Wygładzam” while finishing, a brief „Wklejono” after pasting; a card with a copy button only when pasting failed. The assistant uses a card with the question, the streamed answer, the Codex step and Stop. Draggable, remembers its position, never takes focus. |
+| **Live typing** | In Flow, optional live text appears in the capsule and the final text is pasted once. Other engines can type into the focused window via Accessibility. Applications that break under synthetic keystrokes (Electron, some IDEs) fall back to clipboard paste automatically, and the final pass always goes through the clipboard so the result is deterministic. |
+| **Overlay** | A non-activating capsule: a waveform while listening and two lines of revisable text when preview is enabled, „Przepisuję/Wygładzam” while finishing, a brief „Wklejono” after pasting; a card with a copy button only when pasting failed. The assistant uses a card with the question, the streamed answer, the Codex step and Stop. Draggable, remembers its position, never takes focus. |
 | **Cancel** | Escape during dictation drops everything: no text, no history entry. |
 | **History** | Every dictation is stored in `history.jsonl`, the same format Linux and Windows use, including whether the text actually reached the target application. |
 | **Window** | Przegląd, Historia, Statystyki, Słownik, Ustawienia — the same five pages as the Linux app, same layout and palette. Open with ⌘O from the menu bar. |
@@ -41,22 +41,19 @@ exposes no per-app volume API, so ducking is all-or-nothing here.
 | module | this port |
 |---|---|
 | `recorder` | `Core/AudioCapture.swift` — AVFoundation |
-| `transcriber` | `Core/AppleSpeechEngine.swift` (Apple SFSpeechRecognizer, server-side for Polish) + `Core/WhisperSpeechEngine.swift` (whisper.cpp, on-device, default — see rationale below) |
+| `transcriber` | `Core/Flow/CloudSpeechEngine.swift` (on-device and optional cloud Flow modes), `Core/WhisperSpeechEngine.swift` (local Whisper), `Core/AppleSpeechEngine.swift` (Apple Speech) |
 | `injector` | `Injection/TextInjector.swift` — ladder: Accessibility → CGEvent unicode → clipboard+⌘V |
 | `overlay` | `UI/PillWindow.swift` — borderless non-activating `NSWindow` |
 | `micmute` | not implemented — macOS has no per-app volume API (issue #3 already flags this: "likely ships disabled") |
 
-## Why whisper.cpp instead of the Apple server path by default
+## On-device recognition
 
-Apple's `SFSpeechRecognizer` is the only Apple-native path for Polish on macOS
-(the new `SpeechAnalyzer`/`SpeechTranscriber` don't support `pl-PL`), and it's
-**server-side only** — no on-device option for Polish on this platform. On
-2026-08-10 it silently hung system-wide (zero result, zero error, zero network
-attempt) with no way to recover short of a reboot. `WhisperSpeechEngine`
-(model `ggml-base`, local, offline) is now the default for Polish — same
-whisper.cpp core the project already uses elsewhere, wired into a persistent
-streaming session with local-agreement partial-commit logic. English stays on
-Apple's engine (on-device there, no known issues).
+Flow on Mac uses whisper.cpp on Metal for Polish or English. User vocabulary is
+passed to the decoder and the formatter. When installed, the base model can
+provide quicker interim text while the selected model finalizes each section.
+The capsule shows revisable hypotheses. Only the final text is pasted.
+The original Whisper streaming engine, Apple Speech, and a remote server remain
+selectable in Settings.
 
 ## Install
 

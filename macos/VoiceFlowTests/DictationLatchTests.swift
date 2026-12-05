@@ -16,6 +16,17 @@ final class DictationLatchTests: XCTestCase {
         XCTAssertEqual(latch.pressed(at: 5), .begin)
     }
 
+    func testF5DoubleTapKeepsTheOriginalRecordingUntilThirdTap() {
+        let latch = DictationLatch()
+        XCTAssertEqual(latch.pressed(at: 0), .begin)
+        XCTAssertEqual(latch.released(at: 0.08, latchOnSingleTap: true), .none)
+        XCTAssertEqual(latch.pressed(at: 0.21), .none)
+        XCTAssertEqual(latch.released(at: 0.28, latchOnSingleTap: true), .none)
+        XCTAssertTrue(latch.isLatched)
+        XCTAssertEqual(latch.pressed(at: 605), .none)
+        XCTAssertEqual(latch.released(at: 605.1, latchOnSingleTap: true), .end)
+    }
+
     func testF5HoldStillFinishesOnRelease() {
         let latch = DictationLatch()
         XCTAssertEqual(latch.pressed(at: 0), .begin)

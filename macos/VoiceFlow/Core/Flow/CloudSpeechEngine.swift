@@ -1,18 +1,8 @@
 import AVFoundation
+import Accelerate
 import AppKit
 
-/// Silnik trybu „Flow”: OpenAI `gpt-transcribe` w chmurze, z lokalnym
-/// whisperem jako zabezpieczeniem.
-///
-/// Szybkość bierze się z cięcia w pauzach: gdy od ostatniego cięcia nazbiera
-/// się `chunkMinSeconds` audio, w najcichszym miejscu ostatnich sekund
-/// odcinamy kawałek i wysyłamy go od razu, w trakcie mówienia. Po puszczeniu
-/// klawisza zostaje do policzenia tylko ogon, więc czas oczekiwania nie rośnie
-/// z długością dyktowania (zmierzone: 25 s audio = 0,9–2,6 s w jednym żądaniu).
-///
-/// Bez podglądu na żywo: tekst trafia do aplikacji raz, w całości, po
-/// wygładzeniu. Tak samo działa Wispr Flow, a uniknięcie przepisywania pola w
-/// trakcie mówienia usuwa całą klasę błędów wklejania w Electronie.
+/// Rolling dictation with replaceable local previews and ordered final chunks.
 final class CloudSpeechEngine: SpeechEngine {
     private let queue = DispatchQueue(label: "pl.programo.voiceflow.cloud-asr", qos: .userInteractive)
     private let defaults: UserDefaults
@@ -21,6 +11,7 @@ final class CloudSpeechEngine: SpeechEngine {
     /// Lokalny whisper na wypadek braku sieci/klucza. Ładuje model leniwie,
     /// przy pierwszej awarii, i sam go zwalnia po bezczynności.
     let fallback: WhisperSpeechEngine
+    private let previewEngine: WhisperSpeechEngine
 
     private var continuation: AsyncStream<TranscriptUpdate>.Continuation?
     let updates: AsyncStream<TranscriptUpdate>
@@ -33,7 +24,16 @@ final class CloudSpeechEngine: SpeechEngine {
     private var isFeeding = false
     private var samples: [Float] = []
     private var generation = 0
-    private var cutSampleCount = 0
+    private var processedSamples = 0
+    private let localOnly: Bool
+    private var logCategory: String { localOnly ? "LocalASR" : "CloudASR" }
+    private var previewEnabled = true
+    private var previewBusy = false
+    private var previewAt = 0
+    private var nextPreviewChunk = 0
+    private var finalizedPreviews: [Int: String] = [:]
+    private var previewPrefix = ""
+    private var previewTail = ""
     /// Surowa transkrypcja kolejnych kawałków (liczone równolegle w tle).
     private var chunkTasks: [Task<String, Never>] = []
     /// Wygładzone grupy kawałków zamkniętych na dłuższej pauzie.
@@ -62,7 +62,6 @@ final class CloudSpeechEngine: SpeechEngine {
     private(set) var lastWasPolished = false
 
     static let sampleRate = 16_000
-    static let maxSeconds = 600
     /// Kawałek do transkrypcji wysyłamy po tylu sekundach — krótkie kawałki
     /// liczą się równolegle i po puszczeniu klawisza zostaje mały ogon.
     static let chunkMinSeconds = 8
@@ -79,11 +78,18 @@ final class CloudSpeechEngine: SpeechEngine {
     static let longPauseWindow = 9_600
 
     init(defaults: UserDefaults = .standard, transcriber: OpenAITranscriber = OpenAITranscriber(),
-         polisher: TextPolisher = TextPolisher()) {
+         polisher: TextPolisher = TextPolisher(), localOnly: Bool) {
+        self.localOnly = localOnly
         self.defaults = defaults
         self.transcriber = transcriber
         self.polisher = polisher
         self.fallback = WhisperSpeechEngine(language: "pl", defaults: defaults)
+        if WhisperModelChoice.current(defaults) != .base,
+           FileManager.default.fileExists(atPath: WhisperModelProvisioner.modelURL(for: .base).path) {
+            self.previewEngine = WhisperSpeechEngine(language: "pl", defaults: defaults, fixedModel: .base)
+        } else {
+            self.previewEngine = fallback
+        }
         var cont: AsyncStream<TranscriptUpdate>.Continuation!
         self.updates = AsyncStream { c in cont = c }
         self.continuation = cont
@@ -92,8 +98,15 @@ final class CloudSpeechEngine: SpeechEngine {
     func prewarm() async throws {
         // Nic do ładowania. Bez klucza nie rzucamy: pierwsze dyktowanie pójdzie
         // lokalnie, a log powie dlaczego.
+        if localOnly {
+            try await fallback.prewarm()
+            if previewEngine !== fallback, defaults.object(forKey: SettingsKeys.livePreview) as? Bool ?? true {
+                try? await previewEngine.prewarm()
+            }
+            return
+        }
         if !APIKeys.shared.hasKey(.openAI) {
-            DebugLog.write("CloudASR", "brak klucza OpenAI — dyktowanie pójdzie lokalnym whisperem")
+            DebugLog.write(logCategory, "brak klucza OpenAI — dyktowanie pójdzie lokalnym whisperem")
         }
     }
 
@@ -111,7 +124,14 @@ final class CloudSpeechEngine: SpeechEngine {
             guard let self else { return }
             generation &+= 1
             samples.removeAll(keepingCapacity: true)
-            cutSampleCount = 0
+            processedSamples = 0
+            previewBusy = false
+            previewAt = 0
+            nextPreviewChunk = 0
+            previewPrefix = ""
+            previewTail = ""
+            finalizedPreviews.removeAll()
+            previewEnabled = defaults.object(forKey: SettingsKeys.livePreview) as? Bool ?? true
             chunkTasks.removeAll()
             groupTasks.removeAll()
             groupStartChunk = 0
@@ -126,9 +146,9 @@ final class CloudSpeechEngine: SpeechEngine {
     func feed(_ buffer: AVAudioPCMBuffer) {
         queue.async { [weak self] in
             guard let self, isFeeding, let mono = resample(buffer) else { return }
-            guard samples.count < Self.maxSeconds * Self.sampleRate else { return }
             samples.append(contentsOf: mono)
             cutChunkIfReady()
+            schedulePreview()
         }
     }
 
@@ -136,7 +156,8 @@ final class CloudSpeechEngine: SpeechEngine {
         let (groups, openChunks, previousChunk, tail, myGeneration):
             ([Task<Group, Never>], [Task<String, Never>], Task<String, Never>?, [Float], Int) = queue.sync {
             isFeeding = false
-            let tail = Array(samples[min(cutSampleCount, samples.count)...])
+            let tail = samples
+            samples = []
             let open = Array(chunkTasks[min(groupStartChunk, chunkTasks.count)...])
             let previous = groupStartChunk > 0 ? chunkTasks[groupStartChunk - 1] : nil
             return (groupTasks, open, previous, tail, generation)
@@ -159,7 +180,7 @@ final class CloudSpeechEngine: SpeechEngine {
         lastRawText = nonEmpty.map(\.raw).joined(separator: " ")
         lastWasPolished = !nonEmpty.isEmpty && nonEmpty.allSatisfy(\.polished)
         let text = Self.join(nonEmpty.map(\.text))
-        DebugLog.write("CloudASR", String(format: "domknięte po puszczeniu: %.2f s (grup z tła: %d, kawałków w ostatniej: %d, ogon %.1f s, wygładzone: %@)",
+        DebugLog.write(logCategory, String(format: "domknięte po puszczeniu: %.2f s (grup z tła: %d, kawałków w ostatniej: %d, ogon %.1f s, wygładzone: %@)",
                                           Date().timeIntervalSince(started), groups.count, raws.count,
                                           Double(tail.count) / Double(Self.sampleRate), lastWasPolished ? "tak" : "nie"))
         return text.isEmpty ? nil : text
@@ -188,16 +209,24 @@ final class CloudSpeechEngine: SpeechEngine {
             groupTasks.removeAll()
             groupStartChunk = 0
             groupStartSample = 0
-            cutSampleCount = 0
+            processedSamples = 0
+            previewBusy = false
+            previewAt = 0
+            nextPreviewChunk = 0
+            previewPrefix = ""
+            previewTail = ""
+            finalizedPreviews.removeAll()
+            previewEnabled = defaults.object(forKey: SettingsKeys.livePreview) as? Bool ?? true
         }
     }
 
     // MARK: - Kawałki i grupy (WYŁĄCZNIE na `queue`)
 
     private func cutChunkIfReady() {
-        let pending = samples.count - cutSampleCount
-        guard pending >= Self.chunkMinSeconds * Self.sampleRate else { return }
-        let searchStart = max(cutSampleCount, samples.count - Self.cutSearchSeconds * Self.sampleRate)
+        let pending = samples.count
+        let minimum = localOnly ? 16 : Self.chunkMinSeconds
+        guard pending >= minimum * Self.sampleRate else { return }
+        let searchStart = max(0, samples.count - Self.cutSearchSeconds * Self.sampleRate)
         // Najpierw szukamy długiej pauzy (koniec myśli), potem krótkiej.
         let long = Self.quietestPoint(in: samples, from: searchStart, to: samples.count, window: Self.longPauseWindow)
         let short = Self.quietestPoint(in: samples, from: searchStart, to: samples.count)
@@ -205,27 +234,78 @@ final class CloudSpeechEngine: SpeechEngine {
         let forced = pending >= Self.hardChunkSeconds * Self.sampleRate
         guard isLongPause || short.rms < Self.pauseRMS || forced else { return }
         let cut = isLongPause ? long.index : short.index
-        let piece = Array(samples[cutSampleCount..<cut])
-        cutSampleCount = cut
+        let piece = Array(samples[..<cut])
+        samples.removeFirst(cut)
+        processedSamples += cut
+        previewAt = processedSamples
+        previewTail = ""
         if Self.hasSpeech(piece) {
-            chunkTasks.append(Task<String, Never> { [weak self] in await self?.transcribePiece(piece) ?? "" })
-            DebugLog.write("CloudASR", String(format: "kawałek %.1f s wysłany w tle (pauza %@)",
+            let index = chunkTasks.count
+            let session = generation
+            chunkTasks.append(Task<String, Never> { [weak self] in
+                guard let self else { return "" }
+                let text = await transcribePiece(piece)
+                queue.async {
+                    guard self.isFeeding, self.previewEnabled, self.generation == session else { return }
+                    self.finalizedPreviews[index] = text
+                    while let next = self.finalizedPreviews.removeValue(forKey: self.nextPreviewChunk) {
+                        self.previewPrefix = String((self.previewPrefix + " " + next).suffix(180))
+                        self.nextPreviewChunk += 1
+                    }
+                    self.publishPreview()
+                }
+                return text
+            })
+            DebugLog.write(logCategory, String(format: "kawałek %.1f s w kolejce (pauza %@)",
                                               Double(piece.count) / Double(Self.sampleRate),
                                               isLongPause ? "długa" : forced ? "wymuszona" : "krótka"))
         }
-        let groupSeconds = (cut - groupStartSample) / Self.sampleRate
-        guard isLongPause, groupSeconds >= Self.groupMinSeconds, groupStartChunk < chunkTasks.count else { return }
+        let groupSeconds = (processedSamples - groupStartSample) / Self.sampleRate
+        guard isLongPause || groupSeconds >= 60, groupSeconds >= Self.groupMinSeconds, groupStartChunk < chunkTasks.count else { return }
         let members = Array(chunkTasks[groupStartChunk...])
         let previous = groupStartChunk > 0 ? chunkTasks[groupStartChunk - 1] : nil
         groupStartChunk = chunkTasks.count
-        groupStartSample = cut
+        groupStartSample = processedSamples
         groupTasks.append(Task<Group, Never> { [weak self] in
             var raws: [String] = []
             for task in members { raws.append(await task.value) }
             let context = await previous?.value ?? ""
             return await self?.polishGroup(raws, preceding: context) ?? Group(raw: "", text: "", polished: false)
         })
-        DebugLog.write("CloudASR", "grupa \(members.count) kawałków (\(groupSeconds) s) wygładzana w tle")
+        DebugLog.write(logCategory, "grupa \(members.count) kawałków (\(groupSeconds) s) zamknięta w tle")
+    }
+
+    private func localText(_ audio: [Float], using engine: WhisperSpeechEngine, preview: Bool = false) async -> String {
+        let terms = defaults.stringArray(forKey: SettingsKeys.customVocabulary) ?? []
+        let language = FlowSettings.transcriptionLanguages(defaults).first ?? "pl"
+        let text = await engine.transcribeExternal(samples: audio, prompt: terms.joined(separator: ", "), language: language, filterSilence: preview)
+        return TranscriptCleanup.removeSoundTags(text)
+    }
+
+    private func publishPreview() {
+        let text = [previewPrefix, previewTail].filter { !$0.isEmpty }.joined(separator: " ")
+        if !text.isEmpty { continuation?.yield(.volatile(text)) }
+    }
+
+    private func schedulePreview() {
+        let position = processedSamples + samples.count
+        guard previewEnabled, !previewBusy, position - previewAt >= Self.sampleRate else { return }
+        previewAt = position
+        let audio = samples
+        guard Self.hasSpeech(audio) else { return }
+        previewBusy = true
+        let session = generation
+        let segment = processedSamples
+        Task {
+            let text = await localText(audio, using: previewEngine, preview: true)
+            queue.async {
+                guard self.generation == session else { return }
+                self.previewBusy = false
+                guard self.isFeeding, self.processedSamples == segment, !text.isEmpty else { return }
+                self.previewTail = text
+                self.publishPreview()
+            }
+        }
     }
 
     /// Jedno wygładzenie całej grupy — tak samo dla grup z tła i dla reszty po
@@ -235,8 +315,8 @@ final class CloudSpeechEngine: SpeechEngine {
         let raw = pieces.joined(separator: " ")
         guard !raw.isEmpty else { return Group(raw: "", text: "", polished: true) }
         let (app, skip) = queue.sync { (appName, skipPolish) }
-        guard FlowSettings.polishEnabled, !skip else {
-            return Group(raw: raw, text: TranscriptCleanup.basic(raw), polished: skip)
+        guard !localOnly, !skip, FlowSettings.polishEnabled else {
+            return Group(raw: raw, text: TranscriptCleanup.basic(raw), polished: skip || localOnly)
         }
         // Jeden czysty kawałek z ASR nie potrzebuje LLM — oszczędza ~0,7 s.
         // Kilka kawałków zawsze: granice cięcia stawiają fałszywe kropki.
@@ -251,6 +331,7 @@ final class CloudSpeechEngine: SpeechEngine {
 
     /// Chmura, a przy błędzie lokalny whisper z tego samego audio.
     private func transcribePiece(_ piece: [Float]) async -> String {
+        if localOnly { return await localText(piece, using: fallback) }
         let vocabulary = defaults.stringArray(forKey: SettingsKeys.customVocabulary) ?? []
         let keywords = vocabulary + Self.builtInKeywords
         let fullPrompt = queue.sync { contextPrompt }
@@ -261,12 +342,12 @@ final class CloudSpeechEngine: SpeechEngine {
                 samples: piece, languages: FlowSettings.transcriptionLanguages(defaults),
                 keywords: keywords, prompt: fullPrompt, timeout: 6 + seconds * 0.4
             )
-            DebugLog.write("CloudASR", String(format: "gpt-transcribe: %.1f s audio → %.2f s", seconds, Date().timeIntervalSince(started)))
+            DebugLog.write(logCategory, String(format: "gpt-transcribe: %.1f s audio → %.2f s", seconds, Date().timeIntervalSince(started)))
             return text
         } catch {
             // Escape anuluje zadania kawałków — wtedy NIE liczymy lokalnie.
             if Task.isCancelled || (error as? URLError)?.code == .cancelled || error is CancellationError { return "" }
-            DebugLog.write("CloudASR", "chmura nie odpowiedziała (\(error.localizedDescription)) — liczę lokalnie")
+            DebugLog.write(logCategory, "chmura nie odpowiedziała (\(error.localizedDescription)) — liczę lokalnie")
             let language = defaults.string(forKey: SettingsKeys.language) == "english" ? "en" : "pl"
             let local = await fallback.transcribeExternal(samples: piece, prompt: vocabulary.joined(separator: ", "), language: language)
             return TranscriptCleanup.isJunk(local) ? "" : local
@@ -283,30 +364,31 @@ final class CloudSpeechEngine: SpeechEngine {
     static func quietestPoint(in samples: [Float], from start: Int, to end: Int, window: Int = 3_200) -> (index: Int, rms: Float) {
         let hop = 800
         guard start >= 0, end - start > window else { return (end, 0) }
-        var bestIndex = start
-        var bestEnergy = Float.greatestFiniteMagnitude
-        var index = start
-        while index + window <= end {
-            var sum: Float = 0
-            for i in index..<(index + window) { sum += samples[i] * samples[i] }
-            if sum < bestEnergy { bestEnergy = sum; bestIndex = index }
-            index += hop
+        return samples.withUnsafeBufferPointer { buffer in
+            var bestIndex = start
+            var bestEnergy = Float.greatestFiniteMagnitude
+            for index in stride(from: start, through: end - window, by: hop) {
+                var sum: Float = 0
+                vDSP_svesq(buffer.baseAddress! + index, 1, &sum, vDSP_Length(window))
+                if sum < bestEnergy { bestEnergy = sum; bestIndex = index }
+                if sum == 0 { break }
+            }
+            return (bestIndex + window / 2, (bestEnergy / Float(window)).squareRoot())
         }
-        return (bestIndex + window / 2, (bestEnergy / Float(window)).squareRoot())
     }
 
-    /// Czy w nagraniu w ogóle jest głos — 0,3 s ponad progiem. Chroni przed
+    /// Czy w nagraniu w ogóle jest głos — 0,1 s ponad progiem. Chroni przed
     /// wysyłaniem ciszy (stuknięcie klawisza) i halucynacjami na pustym audio.
-    static func hasSpeech(_ samples: [Float], threshold: Float = 0.02) -> Bool {
-        guard samples.count >= sampleRate / 4 else { return false }
-        let window = 1_600
+    static func hasSpeech(_ samples: [Float], threshold: Float = 0.006) -> Bool {
+        guard samples.count >= sampleRate / 10 else { return false }
+        let window = 800
         var loudWindows = 0
         var index = 0
         while index + window <= samples.count {
             var sum: Float = 0
             for i in index..<(index + window) { sum += samples[i] * samples[i] }
             if (sum / Float(window)).squareRoot() > threshold { loudWindows += 1 }
-            if loudWindows >= 3 { return true }
+            if loudWindows >= 2 { return true }
             index += window
         }
         return false

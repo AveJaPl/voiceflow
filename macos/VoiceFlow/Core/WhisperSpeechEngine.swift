@@ -30,6 +30,8 @@ final class WhisperSpeechEngine: SpeechEngine {
 
     private var language: String
     private var loadedModelChoice: WhisperModelChoice?
+    private let fixedModel: WhisperModelChoice?
+    private var selectedModel: WhisperModelChoice { fixedModel ?? WhisperModelChoice.current(defaults) }
     private let defaults: UserDefaults
     private var context: WhisperContext?
     /// Ustalane w `prewarm` razem z modelem — patrz `WhisperModelChoice.beamSize`.
@@ -152,7 +154,8 @@ final class WhisperSpeechEngine: SpeechEngine {
     private var stepSamples: Int { stepMs * 16_000 / 1000 }
     private var safetyTailSamples: Int { safetyTailMs * 16_000 / 1000 }
 
-    init(language: String = "pl", defaults: UserDefaults = .standard) {
+    init(language: String = "pl", defaults: UserDefaults = .standard, fixedModel: WhisperModelChoice? = nil) {
+        self.fixedModel = fixedModel
         self.language = language
         self.defaults = defaults
         var cont: AsyncStream<TranscriptUpdate>.Continuation!
@@ -170,35 +173,28 @@ final class WhisperSpeechEngine: SpeechEngine {
     /// zaczynając nowe. Bezpieczne do wołania z wielu miejsc naraz.
     @discardableResult
     private func ensureLoaded() async throws -> WhisperContext {
-        let desired = WhisperModelChoice.current(defaults)
-        let (existing, inFlight): (WhisperContext?, Task<WhisperContext, Error>?) = queue.sync {
-            (loadedModelChoice == desired ? context : nil, loadingTask)
-        }
-        if let existing { return existing }
-        if let inFlight {
-            _ = try await inFlight.value
-            let matches = queue.sync { loadedModelChoice == desired }
-            if matches, let loaded = queue.sync(execute: { context }) { return loaded }
-        }
-
-        let task = Task.detached(priority: .userInitiated) { [self] in
-            try await loadModel()
-        }
-        queue.sync { loadingTask = task }
-        do {
-            let loaded = try await task.value
-            queue.sync { loadingTask = nil }
-            return loaded
-        } catch {
-            queue.sync { loadingTask = nil }
-            throw error
+        while true {
+            let desired = selectedModel
+            let (cached, job): (WhisperContext?, Task<WhisperContext, Error>?) = queue.sync {
+                if loadedModelChoice == desired, let context { return (context, nil) }
+                if let loadingTask { return (nil, loadingTask) }
+                let task = Task.detached(priority: .userInitiated) { [self] in
+                    defer { queue.sync { loadingTask = nil } }
+                    return try await loadModel(desired)
+                }
+                loadingTask = task
+                return (nil, task)
+            }
+            if let cached { return cached }
+            // The model selection can change while a load is in flight.
+            // Recheck the published context after all callers have shared that load.
+            _ = try await job?.value
         }
     }
 
     /// Pełne ładowanie: model z dysku (pobranie, jeśli trzeba), VAD, warmup.
     /// Ustawia `context` na `queue` i zwraca go.
-    private func loadModel() async throws -> WhisperContext {
-        let choice = WhisperModelChoice.current(defaults)
+    private func loadModel(_ choice: WhisperModelChoice) async throws -> WhisperContext {
         let modelURL = try await WhisperModelProvisioner.ensureModelAvailable(choice)
         DebugLog.write("WhisperEngine", "model: \(choice.rawValue), beam \(choice.beamSize)")
         queue.sync { self.finalBeamSize = choice.beamSize }
@@ -253,17 +249,17 @@ final class WhisperSpeechEngine: SpeechEngine {
     /// przebieg, te same parametry co przebieg końcowy. Ustawia się w kolejce
     /// za lokalnym dyktowaniem (`queue` jest szeregowa), więc żądanie z sieci
     /// nigdy nie przerywa wypowiedzi użytkownika w połowie.
-    func transcribeExternal(samples: [Float], prompt: String, language requestedLanguage: String? = nil) async -> String {
+    func transcribeExternal(samples: [Float], prompt: String, language requestedLanguage: String? = nil, filterSilence: Bool = true) async -> String {
         guard let context = try? await ensureLoaded() else { return "" }
         scheduleIdleUnload()
         let language = requestedLanguage ?? self.language
         let beam = queue.sync { finalBeamSize }
-        let vad = queue.sync { vadModelPath }
+        let vad = filterSilence ? queue.sync { vadModelPath } : nil
         return await withCheckedContinuation { continuation in
             queue.async {
                 let text = context.transcribeFull(
                     samples: samples, language: language,
-                    initialPrompt: prompt.isEmpty ? "" : "Słownictwo: \(prompt).",
+                    initialPrompt: Self.buildInitialPrompt(vocabulary: prompt.components(separatedBy: ", "), stitchContext: ""),
                     beamSize: beam, vadModelPath: vad
                 )
                 continuation.resume(returning: text)
@@ -324,7 +320,7 @@ final class WhisperSpeechEngine: SpeechEngine {
             // sekund i na zaszumionym nagraniu z AirPods wybierał rosyjski
             // (1.12.2026: „[wypowiedź w języku rosyjskim]” zamiast 55 s dyktowania).
             self.language = selectedLanguage == "english" ? "en" : "pl"
-            if self.loadedModelChoice != WhisperModelChoice.current(self.defaults) { self.context = nil }
+            if self.loadedModelChoice != self.selectedModel { self.context = nil }
             idleUnloadTimer?.cancel()
             idleUnloadTimer = nil
             if context == nil, loadingTask == nil {

@@ -220,8 +220,16 @@ final class WhisperSpeechEngineTests: XCTestCase {
     /// (`AudioCapture.startOverride`/`stopOverride`, patrz jego doc-comment).
     @MainActor
     func testSessionControllerAppliesFinalTextFromWav() async throws {
-        let engine = WhisperSpeechEngine(language: "pl", defaults: Self.testDefaults())
+        try await checkPastedFixture(engine: WhisperSpeechEngine(language: "pl", defaults: Self.testDefaults()))
+    }
 
+    @MainActor
+    func testLocalFlowShowsPreviewThenPastesTheWholeFixtureOnce() async throws {
+        try await checkPastedFixture(engine: CloudSpeechEngine(defaults: Self.testDefaults(), localOnly: true))
+    }
+
+    @MainActor
+    private func checkPastedFixture(engine: SpeechEngine) async throws {
         let audioCapture = AudioCapture()
         audioCapture.startOverride = {}
         audioCapture.stopOverride = {}
@@ -238,6 +246,8 @@ final class WhisperSpeechEngineTests: XCTestCase {
             audioDucker: NoOpDucking(),
             discordMuteToggle: NoOpDiscordMute()
         )
+        var previewCount = 0
+        controller.onUtteranceTextChange = { if !$0.isEmpty { previewCount += 1 } }
         await controller.prewarm() // pobiera/ładuje model + odpala konsumpcję updates
 
         let (chunks, sampleRate) = try Self.loadFixtureChunks()
@@ -266,6 +276,11 @@ final class WhisperSpeechEngineTests: XCTestCase {
             try await Task.sleep(nanoseconds: 100_000_000)
         }
 
+        if engine is CloudSpeechEngine {
+            XCTAssertGreaterThan(previewCount, 0)
+            XCTAssertTrue(injector.applyPlans.isEmpty)
+            XCTAssertEqual(injector.clipboardTexts.count, 1)
+        }
         XCTAssertFalse(injector.clipboardTexts.isEmpty, "applyFinal powinien wstawić tekst przez schowek (oba tryby wstawiania go wołają)")
         let finalText = injector.clipboardTexts.last ?? ""
         DebugLog.write("Test", "SessionController applyFinal: \"\(finalText)\"")

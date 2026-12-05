@@ -83,7 +83,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // Testy jednostkowe ładują aplikację jako host. Bez tej bramki każdy
         // przebieg testów zakładał globalny skrót, łączył się z siecią i ładował
         // model whispera obok zainstalowanej kopii aplikacji.
-        if ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil { return }
+        if ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil || NSClassFromString("XCTestCase") != nil { return }
         DebugLog.write("App", "=== start VoiceFlow, pid \(ProcessInfo.processInfo.processIdentifier) ===")
         // Klucze API PRZED wyborem silnika — od klucza OpenAI zależy, czy
         // domyślny jest tryb Flow.
@@ -139,7 +139,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             let ready = await sessionController?.prewarm() ?? false
             if sessionController?.state == .idle {
                 uiModel.stateTitle = ready ? "Gotowy" : "Model niedostępny"
-                uiModel.stateDetail = ready ? "Przytrzymaj skrót i mów. Fn+Z włącza tryb bez trzymania." : "Sprawdź połączenie i wybór modelu. Kolejne dyktowanie ponowi ładowanie."
+                uiModel.stateDetail = ready ? "Przytrzymaj skrót i mów. Przy wybranym F5 dwa stuknięcia włączają nagrywanie bez trzymania." : "Sprawdź połączenie i wybór modelu. Kolejne dyktowanie ponowi ładowanie."
             }
         }
     }
@@ -376,14 +376,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
             controller.onUtteranceTextChange = { [weak self] utteranceText in
                 guard let self, let controller = self.sessionController else { return }
-                // Live typing = tekst i tak leci pod kursorem w polu docelowym,
-                // pill nie ma po co go duplikować (feedback: "niech tekst będzie
-                // w polu na którym jest focus, nie w tym pillu"). Pill zostaje
-                // małym wskaźnikiem — ikona + fala — przez cały czas mówienia.
-                // Tylko tryb schowka (Electron/IDE, gdzie NIC nie widać w polu
-                // aż do końca) dostaje podgląd w pillu, bo tam nie ma innego
-                // sposobu, żeby użytkownik widział cokolwiek w trakcie mówienia.
-                guard controller.currentInjectionMode == .clipboardFallback else {
+                // Flow keeps hypotheses in the capsule until its final paste.
+                guard engine is CloudSpeechEngine || controller.currentInjectionMode == .clipboardFallback else {
                     self.pillController.model.liveText = ""
                     return
                 }
@@ -418,9 +412,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func makeSpeechEngine(for language: DictationLanguage) throws -> SpeechEngine {
         let code = language == .english ? "en" : "pl"
         switch SpeechEngineChoice.current() {
+        case .localFlow:
+            DebugLog.write("App", "silnik: Flow lokalny, transkrypcja na Macu")
+            return CloudSpeechEngine(localOnly: true)
         case .cloud:
             DebugLog.write("App", "silnik: Flow (gpt-transcribe + wygładzanie), lokalny whisper jako zapas")
-            return CloudSpeechEngine()
+            return CloudSpeechEngine(localOnly: false)
         case .whisper: return WhisperSpeechEngine(language: code)
         case .apple: return try AppleSpeechEngine(locale: Locale(identifier: language == .english ? "en-US" : "pl-PL"))
         case .server: return RemoteWhisperEngine(language: code)

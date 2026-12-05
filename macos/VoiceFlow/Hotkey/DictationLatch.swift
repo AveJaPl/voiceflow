@@ -2,22 +2,7 @@ import Foundation
 
 /// A short F5 tap latches immediately. Modifier shortcuts latch on a double
 /// tap. Another tap ends the session in either case.
-/// Zwykłe przytrzymanie działa jak zawsze — wciskasz, mówisz, puszczasz.
-///
-/// Czysta maszyna stanów między `HotkeyMonitor` (surowe wciśnięcia/puszczenia)
-/// a `SessionController` (begin/end) — bez zegara systemowego w środku, czas
-/// przychodzi z zewnątrz, więc całość testuje się bez klawiatury i bez czekania.
-///
-/// Sekwencja zdarzeń przy podwójnym stuknięciu (dwa szybkie tapy):
-///   tap 1: press → `begin`, release → `end`     (krótka pusta sesja — tak samo
-///                                                działał szybki tap do tej pory)
-///   tap 2: press → `begin`, release → `none`    (zatrzask: sesja zostaje otwarta)
-///   tap 3: press → `none`,  release → `end`    (koniec dyktowania)
-///
-/// Zatrzask celowo NIE opóźnia `begin` do rozstrzygnięcia „tap czy podwójny tap"
-/// — hold-to-talk musi startować natychmiast, a nie po oknie podwójnego
-/// stuknięcia. Kosztem jest pusta sesja po tapie 1, którą `SessionController`
-/// i tak wycisza (pusty tekst = zero wstrzykiwania).
+/// Holding starts immediately and finishes on release.
 final class DictationLatch {
 
     enum Action {
@@ -76,13 +61,17 @@ final class DictationLatch {
         }
         guard let started else { return .none }
         if isLatched {
+            if latchOnSingleTap, now - lastQuickTapReleaseAt <= doubleTapWindowSeconds {
+                lastQuickTapReleaseAt = -.infinity
+                return .none
+            }
             reset()
             return .end
         }
         if now - started <= quickTapMaxSeconds {
             if latchOnSingleTap || now - lastQuickTapReleaseAt <= doubleTapWindowSeconds {
                 isLatched = true
-                lastQuickTapReleaseAt = -.infinity
+                lastQuickTapReleaseAt = latchOnSingleTap ? now : -.infinity
                 return .none
             }
             lastQuickTapReleaseAt = now

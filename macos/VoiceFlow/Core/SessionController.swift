@@ -302,8 +302,16 @@ final class SessionController {
         }
         state = .arming
 
-        let focus = focusProbe.currentFocus()
-        currentInjectionMode = Self.userForcedClipboardMode ? .clipboardFallback : focus.mode
+        // Flow displays interim words in its own panel and always pastes once.
+        // Querying another app's Accessibility tree here can delay microphone start.
+        let focus: FocusInfo
+        if engine is CloudSpeechEngine || Self.userForcedClipboardMode {
+            focus = FocusInfo(frontmostBundleID: NSWorkspace.shared.frontmostApplication?.bundleIdentifier,
+                              mode: .clipboardFallback)
+        } else {
+            focus = focusProbe.currentFocus()
+        }
+        currentInjectionMode = focus.mode
 
         // KAŻDE wciśnięcie skrótu to ZAWSZE nowa, niezależna wypowiedź — nie
         // doklejamy do poprzedniej, nawet przy bardzo krótkiej przerwie
@@ -341,9 +349,9 @@ final class SessionController {
             audioCapture.onLevel = { [weak self] level, _ in
                 self?.handleLevel(level)
             }
-            try audioCapture.start()
             engine.beginUtterance()
             (engine as? CloudSpeechEngine)?.setSkipPolishForCurrentUtterance(utteranceForAssistant)
+            try audioCapture.start()
             state = .listening
             room.reportStarted()
 
@@ -357,6 +365,7 @@ final class SessionController {
             // odcinamy go reszcie systemu.
             ducking.begin()
         } catch {
+            engine.cancelUtterance()
             log.error("AudioCapture start failed: \(error.localizedDescription, privacy: .public)")
             // KRYTYCZNE: bez tego nieudany start zostawiał wyciszony mikrofon
             // systemowy i przyciszone audio NA ZAWSZE — `endUtterance` odbija
@@ -464,7 +473,7 @@ final class SessionController {
         }
 
         var cleaned = alreadyPolished ? finalRaw : TranscriptCleanup.basic(finalRaw)
-        if !alreadyPolished, FlowSettings.polishEnabled, !cleaned.isEmpty {
+        if !(engine is CloudSpeechEngine), !alreadyPolished, FlowSettings.polishEnabled, !cleaned.isEmpty {
             onFinalizingDetail?("Wygładzam")
             let vocabulary = (UserDefaults.standard.stringArray(forKey: SettingsKeys.customVocabulary) ?? []) + CloudSpeechEngine.builtInKeywords
             let app = NSWorkspace.shared.frontmostApplication?.localizedName ?? ""
@@ -609,6 +618,10 @@ final class SessionController {
     }
 
     private func handle(_ update: TranscriptUpdate) {
+        if engine is CloudSpeechEngine, case .volatile(let preview) = update {
+            if state == .listening { onUtteranceTextChange?(preview) }
+            return
+        }
         switch update {
         case .volatile(let text):
             rawTextAccumulator = text

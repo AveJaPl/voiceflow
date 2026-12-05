@@ -102,7 +102,7 @@ enum MainHotkey: String, CaseIterable, Identifiable {
     var label: String {
         switch self {
         case .fn: "Fn / klawisz kuli ziemskiej (zalecane — jak Wispr Flow i Dyktowanie Apple)"
-        case .f5: "F5 — stuknij, aby zacząć, i ponownie, aby skończyć"
+        case .f5: "F5 — stuknij dwukrotnie, aby mówić bez trzymania"
         case .rightOption: "Prawy ⌥ — u Ciebie odpalał się samoistnie"
         case .rightControl: "Prawy ⌃ — może nie istnieć na Twojej klawiaturze"
         case .rightShift: "Prawy ⇧"
@@ -120,6 +120,7 @@ enum SpeechEngineChoice: String, CaseIterable, Identifiable {
     /// Tryb „Flow”: OpenAI gpt-transcribe + wygładzanie Claude'em, lokalny
     /// whisper jako zabezpieczenie. Domyślny, gdy jest klucz OpenAI.
     case cloud
+    case localFlow
     /// Domyślny od 2026-08-10 — lokalnie, offline, zero zależności od serwera
     /// Apple (patrz nagłówek pliku VoiceFlowApp.swift o awarii, która to wymusiła).
     case whisper
@@ -132,19 +133,20 @@ enum SpeechEngineChoice: String, CaseIterable, Identifiable {
 
     var label: String {
         switch self {
-        case .cloud: "Flow: chmura OpenAI + wygładzanie (najdokładniej)"
+        case .localFlow: "Flow na Macu · Whisper"
+        case .cloud: "Flow w chmurze · OpenAI"
         case .whisper: "whisper.cpp (offline, na urządzeniu)"
         case .apple: "Apple (serwer Apple, wymaga sieci)"
         case .server: "Własny serwer transkrypcji (adres niżej)"
         }
     }
 
-    /// Zapisany wybór, a bez niego: chmura, jeśli jest klucz OpenAI.
+    /// New installations use on-device dictation regardless of stored API keys.
     static func current(_ defaults: UserDefaults = .standard) -> SpeechEngineChoice {
         if let stored = defaults.string(forKey: SettingsKeys.speechEngine).flatMap(SpeechEngineChoice.init(rawValue:)) {
             return stored
         }
-        return APIKeys.shared.hasKey(.openAI) ? .cloud : .whisper
+        return .localFlow
     }
 }
 
@@ -503,7 +505,7 @@ struct SettingsView: View {
 
     @ViewBuilder
     private var dictationSections: some View {
-        VFSection(title: "Skrót", subtitle: "Przytrzymaj wybrany klawisz i mów. F5 działa też na jedno stuknięcie.") {
+        VFSection(title: "Skrót", subtitle: "Przytrzymaj wybrany klawisz i mów. Dwukrotne stuknięcie F5 włącza nagrywanie bez trzymania.") {
             VFChoiceList(
                 options: MainHotkey.allCases.map { (value: $0, label: $0.label) },
                 selection: $model.mainHotkey
@@ -517,10 +519,10 @@ struct SettingsView: View {
         VFSection(title: "Podgląd na żywo") {
             VFSettingToggle(
                 title: "Transkrypcja na żywo",
-                subtitle: "Rozpoznawaj w trakcie mówienia i wstawiaj tekst na żywo.",
+                subtitle: "Pokazuj rozpoznawane słowa w trakcie mówienia.",
                 isOn: $model.livePreview
             )
-            VFHint("Wyłączona: w trakcie mówienia pill pokazuje tylko falę dźwięku, a whisper liczy RAZ, po puszczeniu skrótu — zamiast dekodować co 300 ms przez całe dyktowanie. Mniej obciążenia, zero różnicy w tekście końcowym. Działa od następnej wypowiedzi, bez restartu.")
+            VFHint("W trybie Flow słowa pojawiają się w kapsule. Gotowy tekst jest wklejany po zakończeniu nagrania.")
         }
 
         VFSection(title: "Model whisper.cpp") {

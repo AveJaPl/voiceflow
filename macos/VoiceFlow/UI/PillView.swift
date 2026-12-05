@@ -32,11 +32,10 @@ final class PillViewModel: ObservableObject {
 /// Paleta pilla: grafit z białym, jeden akcent na nagrywanie. Bez blur i
 /// gradientów — pill ma być czytelny na każdym tle i nie zwracać uwagi.
 private enum PillStyle {
-    static let surface = Color(red: 0.075, green: 0.075, blue: 0.085)
+    static let surface = Color(red: 0.11, green: 0.13, blue: 0.14)
     static let stroke = Color.white.opacity(0.12)
     static let secondary = Color.white.opacity(0.62)
     static let tertiary = Color.white.opacity(0.4)
-    static let recording = Color(red: 1.0, green: 0.27, blue: 0.23)
     static let success = Color(red: 0.36, green: 0.84, blue: 0.53)
 }
 
@@ -67,30 +66,26 @@ private struct DictationCapsule: View {
 
     var body: some View {
         HStack(spacing: 10) {
-            leading.frame(width: 16, height: 16)
-            Group {
-                switch model.phase {
-                case .listening, .transcribing, .arming:
-                    VoiceWaveform(level: model.audioLevel, barCount: 21)
-                        .frame(height: 20)
-                case .finalizing:
-                    Text(model.finalizingDetail.isEmpty ? "Przepisuję" : model.finalizingDetail)
-                        .font(.system(size: 12, weight: .medium))
-                        .foregroundStyle(PillStyle.secondary)
+            switch model.phase {
+            case .arming, .listening, .transcribing:
+                VoiceWaveform(level: min(1, model.audioLevel * 1.16), barCount: 9)
+                    .frame(width: 34, height: 23)
+                if !model.liveText.isEmpty {
+                    Text(model.liveText.suffix(120))
+                        .font(.system(size: 14, weight: .medium))
+                        .lineLimit(2).truncationMode(.head)
                         .frame(maxWidth: .infinity, alignment: .leading)
-                        .contentTransition(.opacity)
-                case .inserted:
-                    Text("Wklejono")
-                        .font(.system(size: 12, weight: .medium))
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                default:
-                    Text("VoiceFlow").font(.system(size: 12, weight: .medium))
-                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .contentTransition(.interpolate)
+                        .animation(.easeOut(duration: 0.14), value: model.liveText)
                 }
-            }
-            if let note = model.microphoneNote, model.phase == .listening || model.phase == .transcribing {
-                Text(note).font(.system(size: 10, weight: .medium)).foregroundStyle(PillStyle.tertiary)
-                    .lineLimit(1)
+            case .finalizing:
+                ProgressView().controlSize(.mini)
+                Text(model.finalizingDetail.isEmpty ? "Przepisuję" : model.finalizingDetail)
+            case .inserted:
+                Image(systemName: "checkmark")
+                Text("Wklejono")
+            default:
+                Image(systemName: "waveform")
             }
         }
         .padding(.horizontal, 14)
@@ -103,19 +98,6 @@ private struct DictationCapsule: View {
         .accessibilityLabel(accessibilityText)
     }
 
-    @ViewBuilder private var leading: some View {
-        switch model.phase {
-        case .listening, .transcribing, .arming:
-            RecordingDot()
-        case .finalizing:
-            ProgressView().controlSize(.mini).tint(.white)
-        case .inserted:
-            Image(systemName: "checkmark").font(.system(size: 11, weight: .bold)).foregroundStyle(PillStyle.success)
-        default:
-            Image(systemName: "mic.fill").font(.system(size: 11, weight: .medium))
-        }
-    }
-
     private var accessibilityText: String {
         switch model.phase {
         case .listening, .transcribing, .arming: "Nagrywanie"
@@ -123,21 +105,6 @@ private struct DictationCapsule: View {
         case .inserted: "Wklejono"
         default: "VoiceFlow"
         }
-    }
-}
-
-private struct RecordingDot: View {
-    @Environment(\.accessibilityReduceMotion) private var reducedMotion
-    @State private var pulse = false
-
-    var body: some View {
-        Circle().fill(PillStyle.recording)
-            .frame(width: 8, height: 8)
-            .opacity(pulse ? 0.45 : 1)
-            .onAppear {
-                guard !reducedMotion else { return }
-                withAnimation(.easeInOut(duration: 0.8).repeatForever(autoreverses: true)) { pulse = true }
-            }
     }
 }
 
@@ -260,7 +227,7 @@ private struct AssistantCard: View {
     @ViewBuilder private var statusIcon: some View {
         switch assistant.status {
         case .listening:
-            RecordingDot()
+            Image(systemName: "waveform")
         case .thinking, .searching, .working:
             ProgressView().controlSize(.mini).tint(.white)
         case .speaking:

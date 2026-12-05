@@ -236,6 +236,12 @@ final class PlausibilityOverlapTests: XCTestCase {
         XCTAssertTrue(TextPolisher.isPlausibleCleanup(raw: raw, polished: polished))
     }
 
+    func testPolishingCannotReturnOnlyTheFirstTopicOfALongRecording() {
+        let start = "Pierwsze spotkanie zespołu dotyczyło fotografii i ustawienia lamp w nowej pracowni."
+        let end = " Kolejny klient zamówił osobny audyt serwisu internetowego z dostawą raportu we wrześniu."
+        XCTAssertFalse(TextPolisher.isPlausibleCleanup(raw: start + end, polished: start))
+    }
+
     func testAnswerOfSimilarLengthIsRejected() {
         let raw = "Jaka jest stolica Australii i ile ma mieszkańców, bo nie pamiętam tego wcale."
         let answer = "Stolicą Australii jest Canberra, liczy około czterystu pięćdziesięciu tysięcy osób."

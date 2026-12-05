@@ -46,8 +46,20 @@ struct PillDragArea: NSViewRepresentable {
             addCursorRect(bounds, cursor: .openHand)
         }
 
+        private var grabOffset: NSPoint?
+
         override func mouseDown(with event: NSEvent) {
-            window?.performDrag(with: event)
+            grabOffset = event.locationInWindow
+        }
+
+        override func mouseDragged(with event: NSEvent) {
+            guard let window, let grabOffset else { return }
+            let pointer = window.convertPoint(toScreen: event.locationInWindow)
+            window.setFrameOrigin(NSPoint(x: pointer.x - grabOffset.x, y: pointer.y - grabOffset.y))
+        }
+
+        override func mouseUp(with event: NSEvent) {
+            grabOffset = nil
         }
     }
 }
@@ -87,6 +99,8 @@ final class PillWindowController: NSObject {
     /// tylko przy przejściu między fazami — realnie rzadko, nie co słowo.
     private static func targetSize(for phase: PillPhase, assistantReplyLength: Int = 0) -> NSSize {
         switch phase {
+        case .transcribing: NSSize(width: 340, height: 60)
+        case .arming, .listening: NSSize(width: 96, height: 42)
         case .result: NSSize(width: 380, height: 176)
         case .error: NSSize(width: 360, height: 92)
         case .assistant:
@@ -233,7 +247,9 @@ final class PillWindowController: NSObject {
             x = visible.midX - width / 2
             y = visible.minY + bottomMargin
         }
-        let frame = NSRect(x: x, y: y, width: width, height: size.height)
+        let frame = NSRect(x: max(visible.minX, min(x, visible.maxX - width)),
+                           y: max(visible.minY, min(y, visible.maxY - size.height)),
+                           width: width, height: size.height)
 
         isProgrammaticMove = true
 

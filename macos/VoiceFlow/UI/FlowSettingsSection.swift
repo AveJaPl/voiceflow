@@ -22,16 +22,16 @@ struct FlowSettingsSections: View {
     @State private var voices: [(id: String, name: String)] = []
 
     var body: some View {
-        VFSection(title: "Silnik rozpoznawania", subtitle: "Flow to najdokładniejsza i najszybsza droga; lokalny whisper zostaje zabezpieczeniem.") {
+        VFSection(title: "Silnik rozpoznawania", subtitle: "Wybierz, gdzie przetwarzać nagranie.") {
             VFChoiceList(
                 options: SpeechEngineChoice.allCases.map { (value: $0, label: $0.label) },
                 selection: $model.speechEngine
             )
-            VFHint("Flow: nagranie idzie do OpenAI gpt-transcribe (ze słownikiem jako podpowiedziami), długie dyktowanie jest wysyłane kawałkami w trakcie mówienia. Bez sieci albo klucza ten sam fragment liczy lokalny whisper. Zmiana silnika wymaga restartu VoiceFlow.")
+            VFHint("Flow na Macu rozpoznaje i czyści tekst na tym urządzeniu. Flow w chmurze wysyła audio do OpenAI i może wygładzać tekst przez Claude. Zmiana silnika wymaga restartu.")
         }
 
         VFSection(title: "Wygładzanie tekstu", subtitle: "Jak w Wispr Flow: bez „yyy”, „generalnie”, powtórzeń, z poprawną interpunkcją.") {
-            VFSettingToggle(title: "Wygładzaj podyktowany tekst", subtitle: "Claude poprawia tekst przed wklejeniem. Wymaga klucza Anthropic.", isOn: $polishEnabled)
+            VFSettingToggle(title: "Wygładzaj podyktowany tekst", subtitle: "Dotyczy pozostałych silników. Flow na Macu zawsze czyści tekst lokalnie.", isOn: $polishEnabled)
             VFChoiceList(
                 options: [
                     (value: "claude-sonnet-5-5", label: "Claude Sonnet 5.5 — najdokładniej (zalecane)"),

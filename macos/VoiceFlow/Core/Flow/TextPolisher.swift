@@ -87,6 +87,9 @@ struct TextPolisher {
         let ratio = Double(outCount) / Double(rawCount)
         guard ratio <= 1.35 else { return false }
         let overlap = wordOverlap(of: polished, in: raw)
+        // A fluent prefix of a long recording can have perfect one-way overlap.
+        // Check coverage in the opposite direction before accepting a shorter edit.
+        if rawCount > 120, ratio < 0.8, wordOverlap(of: raw, in: polished) < 0.72 { return false }
         if ratio >= 0.45 { return overlap >= 0.6 }
         return ratio >= 0.2 && overlap >= 0.85
     }

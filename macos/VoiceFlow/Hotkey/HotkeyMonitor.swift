@@ -280,8 +280,9 @@ final class HotkeyMonitor {
         // pętli zdarzeń, już po powrocie z callbacku.
         if down {
             DispatchQueue.main.async { [weak self] in self?.onPressed?(now) }
-            watchdogTimer = Timer.scheduledTimer(withTimeInterval: maxHoldDuration, repeats: false) { [weak self] _ in
+            watchdogTimer = Timer.scheduledTimer(withTimeInterval: maxHoldDuration, repeats: true) { [weak self] _ in
                 guard let self, self.isDown else { return }
+                if CGEventSource.keyState(.combinedSessionState, key: self.keyCode) { return }
                 self.log.error("Bezpiecznik: klawisz \"wciśnięty\" dłużej niż \(self.maxHoldDuration, privacy: .public)s bez puszczenia — wymuszam zwolnienie")
                 DebugLog.write("Hotkey", "Bezpiecznik: wymuszone zwolnienie po \(self.maxHoldDuration)s bez realnego puszczenia klawisza")
                 self.setDown(false)

@@ -138,6 +138,7 @@ final class AudioCapture {
         }
         engine.inputNode.removeTap(onBus: 0)
         engine.stop()
+        deliveryQueue.sync {} // Deliver the last captured buffer before final ASR.
         isRunning = false
         log.info("AudioCapture stopped")
     }

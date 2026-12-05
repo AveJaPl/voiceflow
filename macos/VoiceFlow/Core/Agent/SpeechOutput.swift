@@ -6,7 +6,7 @@ enum SpeechVoiceProvider: String, CaseIterable { case elevenLabs, openAI, system
 @MainActor final class SpeechOutput: NSObject, AVSpeechSynthesizerDelegate {
     /// „Melania PL” z biblioteki ElevenLabs — natywny polski głos (angielskie
     /// głosy premade czytają polski z akcentem). Na koncie bez tego głosu API
-    /// zwróci błąd, a łańcuch przejdzie na OpenAI/system.
+    /// zwróci błąd, a łańcuch przejdzie na głos systemowy.
     static let defaultElevenLabsVoiceID = "ITNQJp1lNjWbRXyrydj4"
     /// Krótkie stałe frazy („Już sprawdzam.”) syntezujemy raz i odtwarzamy z
     /// pamięci — potwierdzenie ma zabrzmieć od razu, bez rundy do API.
@@ -141,7 +141,7 @@ enum SpeechVoiceProvider: String, CaseIterable { case elevenLabs, openAI, system
                 guard let self else { continuation.finish(); return }
                 let order: [SpeechVoiceProvider]
                 switch preferred() {
-                case .elevenLabs: order = [.elevenLabs, .openAI, .system]
+                case .elevenLabs: order = [.elevenLabs, .system]
                 case .openAI: order = [.openAI, .elevenLabs, .system]
                 case .system: order = [.system]
                 }

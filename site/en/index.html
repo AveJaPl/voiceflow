@@ -18,7 +18,19 @@
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link href="https://fonts.googleapis.com/css2?family=Archivo:wght@500;600;700;800&family=Inter:wght@400;500;600&family=JetBrains+Mono:wght@400&display=swap" rel="stylesheet">
-<script defer src="https://umami.pbdevs.com/script.js" data-website-id="7c5b575e-29f3-4376-94e1-a2335105a80b"></script>
+<!-- Umami liczy tylko ludzi: odslona i zdarzenia czekaja na pierwszy ruch myszy, dotyk, kolko
+     albo klawisz (scrapery z prawdziwa przegladarka laduja strone i znikaja bez tego). Bez liczenia,
+     gdy przegladarka zglasza automatyzacje albo rysuje bez karty graficznej. Ten sam kod co na pbdevs.com. -->
+<script>(function(){
+var s=["pointermove","pointerdown","wheel","touchstart","keydown"],z,c=new Promise(function(r){z=r});
+function k(){try{var g=document.createElement("canvas").getContext("webgl");if(!g)return false;
+var i=g.getExtension("WEBGL_debug_renderer_info");
+return /swiftshader|llvmpipe|softpipe/i.test(String(g.getParameter(i?i.UNMASKED_RENDERER_WEBGL:g.RENDERER)))}catch(e){return false}}
+function h(e){if(!e.isTrusted)return;s.forEach(function(n){removeEventListener(n,h,true)});z(!(navigator.webdriver||k()))}
+s.forEach(function(n){addEventListener(n,h,{capture:true,passive:true})});
+window.umamiTylkoLudzie=function(t,p){return c.then(function(ok){return ok?p:false})};
+})();</script>
+<script defer src="https://umami.pbdevs.com/script.js" data-website-id="7c5b575e-29f3-4376-94e1-a2335105a80b" data-before-send="umamiTylkoLudzie"></script>
 <style>
 :root{
   --bg:#0b0b0c; --surface:rgba(22,22,24,.72); --surface-solid:#161618;

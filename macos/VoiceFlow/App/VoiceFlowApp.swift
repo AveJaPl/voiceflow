@@ -98,6 +98,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // wie dlaczego. Naprawiamy to sami, zanim cokolwiek zaczniemy.
         InputDeviceSwitcher().recoverIfStuck()
         setupStatusItem()
+        LaunchAtLogin.apply(preference: LaunchAtLogin.preference())
         requestAccessibilityPermissionIfNeeded()
         setupSessionController()
         setupAssistant()

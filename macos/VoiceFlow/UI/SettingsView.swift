@@ -243,6 +243,12 @@ final class SettingsModel: ObservableObject {
     @Published var engineShareEnabled: Bool {
         didSet { defaults.set(engineShareEnabled, forKey: SettingsKeys.engineShareEnabled) }
     }
+    @Published var launchAtLogin: Bool {
+        didSet {
+            defaults.set(launchAtLogin, forKey: LaunchAtLogin.preferenceKey)
+            LaunchAtLogin.apply(preference: launchAtLogin)
+        }
+    }
     /// Minuty bezczynności, po których whisper zwalnia model (0 = nigdy).
     @Published var modelIdleUnloadMinutes: Int {
         didSet { defaults.set(modelIdleUnloadMinutes, forKey: SettingsKeys.modelIdleUnloadMinutes) }
@@ -306,6 +312,7 @@ final class SettingsModel: ObservableObject {
         self.labEnabled = defaults.bool(forKey: SettingsKeys.labEnabled)
         self.transcriptionServerURL = defaults.string(forKey: SettingsKeys.transcriptionServerURL) ?? ""
         self.engineShareEnabled = defaults.bool(forKey: SettingsKeys.engineShareEnabled)
+        self.launchAtLogin = LaunchAtLogin.preference(in: defaults)
         self.modelIdleUnloadMinutes = defaults.object(forKey: SettingsKeys.modelIdleUnloadMinutes) == nil
             ? WhisperSpeechEngine.defaultIdleUnloadMinutes
             : defaults.integer(forKey: SettingsKeys.modelIdleUnloadMinutes)
@@ -636,6 +643,17 @@ struct SettingsView: View {
 
     @ViewBuilder
     private var advancedSections: some View {
+        VFSection(title: "Uruchamianie") {
+            VFSettingToggle(
+                title: "Uruchamiaj przy logowaniu",
+                subtitle: "Bez tego po restarcie Maca skrót nic nie robi, dopóki nie otworzysz VoiceFlow ręcznie.",
+                isOn: $model.launchAtLogin
+            )
+            if model.launchAtLogin && LaunchAtLogin.needsApproval {
+                VFHint("macOS czeka na zgodę: Ustawienia systemowe → Ogólne → Rzeczy otwierane podczas logowania → włącz VoiceFlow.")
+            }
+        }
+
         VFSection(title: "Silnik rozpoznawania", subtitle: "Dotyczy wyłącznie polskiego.") {
             VFChoiceList(
                 options: SpeechEngineChoice.allCases.map { (value: $0, label: $0.label) },

@@ -7,10 +7,11 @@
  */
 
 import { historyTotals, withSilentMembers } from './store.js';
+import { isMode } from './roomState.js';
 
 // `/session/end` stoi przed `/session`, bo alternatywa jest uporządkowana —
 // odwrotna kolejność zjadałaby dłuższą trasę krótszym wariantem.
-const ROOM_PATH = /^\/api\/rooms\/([^/]+)(\/join|\/ranking|\/history|\/timeline|\/session\/end|\/session)?$/;
+const ROOM_PATH = /^\/api\/rooms\/([^/]+)(\/join|\/ranking|\/history|\/timeline|\/mode|\/session\/end|\/session)?$/;
 
 export function routeFor(method, url) {
   if (method === 'GET' && url === '/health') return { name: 'health', code: null };
@@ -25,6 +26,7 @@ export function routeFor(method, url) {
   if (method === 'GET' && tail === '/ranking') return { name: 'ranking', code };
   if (method === 'GET' && tail === '/history') return { name: 'history', code };
   if (method === 'GET' && tail === '/timeline') return { name: 'timeline', code };
+  if (method === 'POST' && tail === '/mode') return { name: 'setMode', code };
   if (method === 'POST' && tail === '/session/end') return { name: 'endSession', code };
   if (method === 'POST' && tail === '/session') return { name: 'startSession', code };
   return null;
@@ -54,7 +56,7 @@ async function readJson(req) {
   }
 }
 
-export function createHttpApi({ store }) {
+export function createHttpApi({ store, hub = null }) {
   return async function handle(req, res) {
     const [rawPath, rawQuery] = req.url.split('?');
     const query = new URLSearchParams(rawQuery ?? '');
@@ -95,6 +97,18 @@ export function createHttpApi({ store }) {
       return sendJson(res, 200, { room, session, device: { id: device.id, name: device.name } });
     }
 
+    if (route.name === 'setMode') {
+      const body = await readJson(req);
+      if (body === null) return sendJson(res, 400, { error: 'invalid_json' });
+      const mode = String(body.mode ?? '');
+      if (!isMode(mode)) return sendJson(res, 400, { error: 'invalid_mode' });
+      await store.setRoomMode(room.id, mode);
+      // Baza pamięta, hub działa. Bez tego drugiego przełącznik zaczynałby
+      // obowiązywać dopiero po ponownym połączeniu każdej z aplikacji.
+      hub?.setMode(room.code, mode);
+      return sendJson(res, 200, { room: { ...room, mode } });
+    }
+
     if (route.name === 'endSession') {
       const active = await store.activeSession(room.id);
       if (active) await store.endSession(active.id);
@@ -120,10 +134,11 @@ export function createHttpApi({ store }) {
       // a dwa odpytania dawałyby widok, w którym sumy nie zgadzają się z listą.
       const limit = clampLimit(query.get('limit'));
       const offset = Math.max(0, Number(query.get('offset')) || 0);
-      const [page, people, sessionCount] = await Promise.all([
+      const [page, people, sessionCount, hours] = await Promise.all([
         store.sessionHistory(room.id, limit, offset),
         store.roomSummary(room.id),
         store.sessionCount(room.id),
+        store.hourlyActivity(room.id),
       ]);
       // Zapytanie pobrało jeden wiersz ponad limit — on nie jedzie do klienta,
       // służy wyłącznie za odpowiedź na „czy jest coś dalej".
@@ -135,6 +150,7 @@ export function createHttpApi({ store }) {
         people,
         hasMore,
         offset,
+        hours,
         // Sumy dotyczą CAŁEGO pokoju, nie tej strony wyników — inaczej
         // przewijanie historii zmieniałoby dorobek ludzi w locie.
         totals: historyTotals(sessionCount, people),

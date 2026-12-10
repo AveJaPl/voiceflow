@@ -111,6 +111,25 @@ export function timelineRows(rows) {
   }));
 }
 
+/**
+ * Rozkład dobowy: ile słów pada w pokoju o której godzinie, przez wszystkie sesje.
+ *
+ * Godzina jest w UTC, bo baza nie ma prawa zgadywać, w jakiej strefie siedzi
+ * osoba patrząca na tablicę. Przesunięcie na czas lokalny robi przeglądarka,
+ * która swoją strefę zna.
+ */
+export function hourlyRows(rows) {
+  const byHour = new Array(24).fill(null).map((_unused, hour) => ({
+    hour, words: 0, dictations: 0,
+  }));
+  for (const row of rows) {
+    const hour = Number(row.hour);
+    if (!Number.isInteger(hour) || hour < 0 || hour > 23) continue;
+    byHour[hour] = { hour, words: Number(row.words), dictations: Number(row.dictations) };
+  }
+  return byHour;
+}
+
 /** Dorobek każdej osoby w pokoju przez WSZYSTKIE sesje, nie tylko bieżącą. */
 export function summaryRows(rows) {
   return rows
@@ -175,7 +194,7 @@ export function createStore(pool) {
     async createRoom(name) {
       const code = generateCode();
       const { rows } = await pool.query(
-        'INSERT INTO rooms (code, name) VALUES ($1, $2) RETURNING id, code, name',
+        'INSERT INTO rooms (code, name) VALUES ($1, $2) RETURNING id, code, name, mode',
         [code, name ?? null],
       );
       return rows[0];
@@ -183,10 +202,15 @@ export function createStore(pool) {
 
     async roomByCode(code) {
       const { rows } = await pool.query(
-        'SELECT id, code, name FROM rooms WHERE code = $1',
+        'SELECT id, code, name, mode FROM rooms WHERE code = $1',
         [String(code).toUpperCase()],
       );
       return rows[0] ?? null;
+    },
+
+    /** Wartość jest sprawdzona wyżej — do bazy nie trafia cudzy tekst z żądania. */
+    async setRoomMode(roomId, mode) {
+      await pool.query('UPDATE rooms SET mode = $2 WHERE id = $1', [roomId, mode]);
     },
 
     async joinRoom(roomId, deviceId) {
@@ -269,6 +293,21 @@ export function createStore(pool) {
         [sessionId, bucketSeconds],
       );
       return timelineRows(rows);
+    },
+
+    /** O której godzinie ten pokój pracuje — zbiorczo, ze wszystkich sesji. */
+    async hourlyActivity(roomId) {
+      const { rows } = await pool.query(
+        `SELECT extract(hour FROM d.at AT TIME ZONE 'UTC')::int AS hour,
+                COALESCE(SUM(d.words), 0) AS words,
+                COUNT(*)                  AS dictations
+         FROM dictations d
+         JOIN sessions s ON s.id = d.session_id
+         WHERE s.room_id = $1
+         GROUP BY hour`,
+        [roomId],
+      );
+      return hourlyRows(rows);
     },
 
     /** Ile sesji miał ten pokój w całości — niezależnie od strony wyników. */

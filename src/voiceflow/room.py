@@ -54,6 +54,8 @@ class RoomClient:
         self._connected = False
         #: Ostatnio rozgłoszony utwór, żeby nie powtarzać tego samego.
         self._now_playing: dict[str, str] | None = None
+        #: To samo dla zużycia Claude Code.
+        self._claude_usage: dict[str, int] | None = None
         #: Name of whoever is speaking elsewhere, or None when the room is quiet.
         self._remote_speaker: str | None = None
         #: True once we quietened this machine for somebody else, so the restore
@@ -80,6 +82,21 @@ class RoomClient:
         self._publish_state()
         self._send({"type": "speaking_started"})
 
+    def report_released(self) -> None:
+        """Capture has ended; let the room speak while this machine transcribes.
+
+        Transcription can take longer than the dictation itself — a large model
+        on a processor runs slower than real time — and the room used to stay
+        locked for all of it by somebody who had already stopped talking. The
+        room's rule is "one microphone at a time", and a microphone that is no
+        longer recording is not one of them.
+
+        Zero words frees the slot without writing a row. The real numbers
+        follow from :meth:`report_finished`, which the service records even
+        though this device is no longer the speaker by then.
+        """
+        self._release()
+
     def report_finished(self, *, words: int, seconds: float) -> None:
         self._speaking_here = False
         self._publish_state()
@@ -93,6 +110,10 @@ class RoomClient:
         kept everybody else blocked until the heartbeat expired ten seconds
         later. Zero words is how the server knows not to write a row for it.
         """
+        self._release()
+
+    def _release(self) -> None:
+        """Give the room's single microphone back, recording nothing."""
         self._speaking_here = False
         self._publish_state()
         self._send({"type": "speaking_ended", "words": 0, "seconds": 0})
@@ -100,14 +121,43 @@ class RoomClient:
     def report_now_playing(self, track: dict[str, str] | None) -> None:
         """Publish what is playing here, but only when it actually changed.
 
-        The room shows it live and the server forgets it immediately — there is
-        no table for this. Sending on every poll would be a message a second for
-        a value that changes once per song.
+        Silent unless `share_music` is on: what somebody listens to is about
+        them, not about the work, and joining a room does not grant it. The
+        room shows it live and the server forgets it immediately — there is no
+        table for this. Sending on every poll would be a message a second for a
+        value that changes once per song.
         """
+        if not self.config.share_music:
+            return
         if track == self._now_playing:
             return
         self._now_playing = track
         self._send({"type": "now_playing", "track": track})
+
+    def report_claude_usage(self, usage: dict[str, int] | None) -> None:
+        """Publish this machine's Claude Code limit usage, when allowed.
+
+        On unless `share_claude_usage` was switched off — a room is a shared
+        table and the numbers say nothing about content. Still gated: this says
+        something about how a person works, which is a step past the word counts
+        the room exists to compare. Same transient treatment as the music.
+        """
+        if not self.config.share_claude_usage:
+            return
+        if usage == self._claude_usage:
+            return
+        self._claude_usage = usage
+        self._send({"type": "claude_usage", "usage": usage})
+
+    @property
+    def speaking_here(self) -> bool:
+        """Czy TA maszyna właśnie dyktuje — bramka pulsu łącza.
+
+        Serwer rozumie puls jako „wciąż mówię" (odświeża nim wyłącznie wpis
+        mówiącego), więc puls wysyłany w ciszy podtrzymywał w nieskończoność
+        wpis po zgubionym speaking_ended.
+        """
+        return self._speaking_here
 
     def heartbeat(self) -> None:
         self._send({"type": "heartbeat"})
@@ -124,6 +174,7 @@ class RoomClient:
         # Serwer trzyma kafelek tylko w pamięci procesu i zapomniał go razem
         # z połączeniem; bez tego po powrocie nie wysłalibyśmy go ponownie.
         self._now_playing = None
+        self._claude_usage = None
         self._set_remote_speaker(None)
         self._publish_state()
         LOGGER.info("Pokój niedostępny; dyktowanie działa lokalnie")
@@ -172,6 +223,14 @@ class RoomClient:
             # minut trafiało to w każde dłuższe dyktowanie.
             if self._speaking_here:
                 self._send({"type": "speaking_started"})
+            else:
+                # Odwrotny przypadek: łącze padło dokładnie między końcem
+                # mówienia a dostarczeniem speaking_ended. Serwer trzymał nas
+                # jako mówiącego w nieskończoność, a my widzieliśmy „siebie"
+                # jako cudze dyktowanie i blokowaliśmy własny skrót aż do
+                # restartu demona. Zwolnienie w ciemno jest dla serwera
+                # no-opem, chyba że wisi na nim właśnie nasz stary wpis.
+                self._send({"type": "speaking_ended", "words": 0, "seconds": 0})
         kind = payload.get("type")
         if kind == "speaking_denied":
             self._set_remote_speaker(payload.get("blockedBy"))

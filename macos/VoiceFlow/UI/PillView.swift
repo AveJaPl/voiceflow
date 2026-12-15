@@ -14,8 +14,8 @@ final class PillViewModel: ObservableObject {
     @Published var resultText: String = ""
     /// Rośnie przy każdym nowym uzbrojeniu (zachowane dla zgodności).
     @Published var armTrigger: Int = 0
-    /// Co teraz robi domykanie: „Przepisuję”, „Wygładzam”.
-    @Published var finalizingDetail: String = ""
+    /// Lay out text at its final width even while the panel is expanding.
+    @Published var transcriptWidth: CGFloat = 420
     /// Wbudowany mikrofon zamiast słuchawek — mała etykieta w kapsule.
     @Published var microphoneNote: String?
     /// Karta asystenta (nil = zwykłe dyktowanie).
@@ -61,50 +61,102 @@ struct PillView: View {
 
 // MARK: - Kapsuła dyktowania
 
-private struct DictationCapsule: View {
-    @ObservedObject var model: PillViewModel
+struct PillTranscript: View {
+    let text: String
+    let width: CGFloat
 
     var body: some View {
-        HStack(spacing: 10) {
-            switch model.phase {
-            case .arming, .listening, .transcribing:
-                VoiceWaveform(level: min(1, model.audioLevel * 1.16), barCount: 9)
-                    .frame(width: 34, height: 23)
-                if !model.liveText.isEmpty {
-                    Text(model.liveText.suffix(120))
-                        .font(.system(size: 14, weight: .medium))
-                        .lineLimit(2).truncationMode(.head)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .contentTransition(.interpolate)
-                        .animation(.easeOut(duration: 0.14), value: model.liveText)
-                }
-            case .finalizing:
-                ProgressView().controlSize(.mini)
-                Text(model.finalizingDetail.isEmpty ? "Przepisuję" : model.finalizingDetail)
-            case .inserted:
-                Image(systemName: "checkmark")
-                Text("Wklejono")
-            default:
-                Image(systemName: "waveform")
-            }
-        }
-        .padding(.horizontal, 14)
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background(PillStyle.surface, in: Capsule())
-        .overlay(Capsule().strokeBorder(PillStyle.stroke, lineWidth: 1))
-        .overlay(PillDragArea().accessibilityHidden(true))
-        .animation(.easeOut(duration: 0.15), value: model.phase)
-        .accessibilityElement(children: .ignore)
-        .accessibilityLabel(accessibilityText)
+        Text(verbatim: text)
+            .font(.system(size: 14, weight: .medium))
+            .lineSpacing(3)
+            .multilineTextAlignment(.leading)
+            .frame(width: width, alignment: .leading)
+            .fixedSize(horizontal: false, vertical: true)
+    }
+}
+
+private struct DictationCapsule: View {
+    @ObservedObject var model: PillViewModel
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var hasEarlierLines = false
+
+    private var hasTranscript: Bool {
+        !model.liveText.isEmpty && (model.phase == .transcribing || model.phase == .finalizing)
     }
 
-    private var accessibilityText: String {
-        switch model.phase {
-        case .listening, .transcribing, .arming: "Nagrywanie"
-        case .finalizing: model.finalizingDetail.isEmpty ? "Przepisuję" : model.finalizingDetail
-        case .inserted: "Wklejono"
-        default: "VoiceFlow"
+    var body: some View {
+        let shape = RoundedRectangle(cornerRadius: 21, style: .continuous)
+        ZStack {
+            if model.phase == .inserted {
+                HStack(spacing: 7) {
+                    Image(systemName: "checkmark").foregroundStyle(PillStyle.success)
+                    Text("Wklejono")
+                }
+                .font(.system(size: 13, weight: .medium))
+                .fixedSize()
+                .transition(.opacity.combined(with: .scale(scale: 0.92)))
+            } else {
+                HStack(spacing: 12) {
+                    if model.phase == .finalizing {
+                        Image(systemName: "arrow.down.doc")
+                            .font(.system(size: 16, weight: .semibold))
+                            .symbolEffect(.bounce.down, options: .repeating, isActive: !reduceMotion)
+                            .frame(width: 30, height: 22)
+                            .accessibilityLabel("Wklejam")
+                    } else {
+                        VoiceWaveform(level: min(1, model.audioLevel * 1.16), barCount: 9)
+                            .frame(width: 30, height: 22)
+                            .accessibilityLabel("Nagrywanie")
+                    }
+                    if hasTranscript {
+                        ScrollView(.vertical) {
+                            PillTranscript(text: model.liveText, width: model.transcriptWidth)
+                                .contentTransition(.identity)
+                                .overlay(PillDragArea().accessibilityHidden(true))
+                        }
+                        .defaultScrollAnchor(.bottomLeading)
+                        .defaultScrollAnchor(.leading, for: .alignment)
+                        .environment(\.colorScheme, .dark)
+                        .onScrollGeometryChange(for: Bool.self) { geometry in
+                            geometry.contentOffset.y > 1
+                        } action: { _, scrolled in
+                            hasEarlierLines = scrolled
+                        }
+                        .mask {
+                            VStack(spacing: 0) {
+                                if hasEarlierLines {
+                                    LinearGradient(colors: [.clear, .white], startPoint: .top, endPoint: .bottom)
+                                        .frame(height: 14)
+                                }
+                                Rectangle()
+                            }
+                        }
+                        // Reveal the next words from the leading edge without
+                        // shifting the meter or rewrapping the previous line.
+                        .frame(width: model.transcriptWidth)
+                        .frame(minWidth: 0, maxWidth: .infinity, minHeight: 0, maxHeight: .infinity, alignment: .leading)
+                        .clipped()
+                        .transition(.opacity)
+                    } else if model.phase == .finalizing {
+                        Text("Wklejam…").font(.system(size: 13, weight: .medium)).fixedSize()
+                    }
+                }
+                .padding(.horizontal, 16)
+                .padding(.vertical, hasTranscript ? 11 : 0)
+                .transition(.opacity)
+            }
         }
+        .frame(minWidth: 0, maxWidth: .infinity, minHeight: 0, maxHeight: .infinity)
+        .background(PillStyle.surface, in: shape)
+        .clipShape(shape)
+        .overlay(shape.strokeBorder(PillStyle.stroke, lineWidth: 1))
+        .overlay(alignment: .leading) {
+            // Keep the entire compact pill draggable. In the expanded state the
+            // text has its own drag surface inside the scroll view for wheel input.
+            PillDragArea().frame(width: hasTranscript ? 58 : nil).accessibilityHidden(true)
+        }
+        .animation(reduceMotion ? nil : .easeInOut(duration: 0.16), value: model.phase)
+        .accessibilityElement(children: .combine)
     }
 }
 

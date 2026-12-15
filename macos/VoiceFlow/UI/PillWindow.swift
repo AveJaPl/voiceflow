@@ -64,66 +64,57 @@ struct PillDragArea: NSViewRepresentable {
     }
 }
 
-/// Właściciel cyklu życia panelu + pozycjonowania.
-///
-/// Redesign 2026-08-09: PillView jest teraz kartą (VStack, tekst zawijany na
-/// kilka linii, `.result` ze scrollem) — jej naturalny rozmiar zależy od
-/// TREŚCI (długość tekstu), nie tylko od fazy jak poprzednio. Zamiast
-/// zgadywać szerokość/wysokość z wyprzedzeniem, okno MIERZY SIĘ do realnego
-/// rozmiaru `NSHostingView` (`fittingSize`) po każdej zmianie fazy/tekstu —
-/// to jedyny sposób, żeby karta z przyciskiem kopiowania i wieloliniowym
-/// tekstem nigdy nie była ani za ciasna (obcięta treść), ani za luźna (dziura).
+/// Measures the exact SwiftUI text used in the panel. Keep its line breaks
+/// fixed during a resize so every intermediate frame reveals the same layout.
 final class PillWindowController: NSObject {
     let model: PillViewModel
     private let panel: PillPanel
     private let hosting: NSHostingView<PillView>
+    private let measure = NSHostingView(rootView: PillTranscript(text: "", width: 420))
     private var cancellables: Set<AnyCancellable> = []
-
     private let bottomMargin: CGFloat = 28
     private let defaults: UserDefaults
-
-    /// Środek okna, do którego wraca po każdej zmianie rozmiaru (fazy). `nil`
-    /// dopóki użytkownik nigdy nie przeciągnął pilla — wtedy liczymy domyślną
-    /// pozycję (wyśrodkowany, przy dolnej krawędzi) jak dotychczas.
     private var userCenter: CGPoint?
-    /// Odróżnia przesunięcie okna PRZEZ NAS (`resize(to:)`) od realnego
-    /// przeciągnięcia myszą przez użytkownika — inaczej każda zmiana fazy
-    /// zostałaby błędnie zapisana jako "nowa pozycja użytkownika".
+    private var motion: Timer?
+    private var targetFrame: NSRect?
     private var isProgrammaticMove = false
+    private static let compact = NSSize(width: 96, height: 42)
+    static let confirmationDuration: TimeInterval = 0.88
 
-    /// Rozmiar zależy WYŁĄCZNIE od fazy, NIGDY od długości tekstu w danej
-    /// chwili. Wcześniejsza wersja mierzyła się do treści przy KAŻDEJ zmianie
-    /// `liveText` (czyli przy każdym słowie z ASR) — okno skakało kilka razy
-    /// na sekundę. Teraz tekst rośnie i zawija się PŁYNNIE wewnątrz stałej
-    /// ramki (SwiftUI samo animuje layout tekstu), a okno zmienia rozmiar
-    /// tylko przy przejściu między fazami — realnie rzadko, nie co słowo.
-    private static func targetSize(for phase: PillPhase, assistantReplyLength: Int = 0) -> NSSize {
-        switch phase {
-        case .transcribing: NSSize(width: 340, height: 60)
-        case .arming, .listening: NSSize(width: 96, height: 42)
-        case .result: NSSize(width: 380, height: 176)
-        case .error: NSSize(width: 360, height: 92)
+    private func currentSize() -> NSSize {
+        switch model.phase {
+        case .transcribing, .finalizing:
+            guard !model.liveText.isEmpty else { return NSSize(width: 152, height: 44) }
+            let screen = targetScreen()?.visibleFrame.size ?? NSSize(width: 1024, height: 768)
+            // Outer inset, side padding, meter and gap in DictationCapsule.
+            let chrome: CGFloat = 2 * (4 + 16) + 30 + 12
+            let limit = min(420, floor(screen.width * 0.7) - chrome)
+            let sample = String(model.liveText.prefix(80)) as NSString
+            let font = NSFont.systemFont(ofSize: 14, weight: .medium)
+            let width = min(limit, max(80, ceil(sample.size(withAttributes: [.font: font]).width) + 4))
+            if model.transcriptWidth != width { model.transcriptWidth = width }
+            measure.rootView = PillTranscript(text: model.liveText, width: width)
+            let height = ceil(measure.fittingSize.height) + 2 * (4 + 11)
+            return NSSize(width: width + chrome, height: min(max(52, height), floor(screen.height * 0.55)))
+        case .inserted: return NSSize(width: 132, height: 44)
+        case .result: return NSSize(width: 380, height: 176)
+        case .error: return NSSize(width: 360, height: 92)
         case .assistant:
-            // Trzy stałe wysokości zamiast mierzenia treści co token: karta
-            // rośnie najwyżej dwa razy na odpowiedź i nie skacze w trakcie.
-            NSSize(width: 460, height: assistantReplyLength == 0 ? 118 : assistantReplyLength < 160 ? 176 : 248)
-        default: NSSize(width: 196, height: 44)
+            return NSSize(width: 460, height: assistantReplyBucket == 0 ? 118 : assistantReplyBucket < 160 ? 176 : 248)
+        default: return Self.compact
         }
     }
 
     private var assistantReplyBucket = 0
     private var assistantCancellable: AnyCancellable?
 
-    private func currentSize() -> NSSize {
-        Self.targetSize(for: model.phase, assistantReplyLength: assistantReplyBucket)
-    }
-
     init(model: PillViewModel = PillViewModel(), defaults: UserDefaults = .standard) {
         self.model = model
         self.defaults = defaults
-        let initialRect = NSRect(origin: .zero, size: Self.targetSize(for: model.phase))
+        let initialRect = NSRect(origin: .zero, size: Self.compact)
         panel = PillPanel(contentRect: initialRect)
         hosting = NSHostingView(rootView: PillView(model: model))
+        hosting.sizingOptions = []
         hosting.frame = initialRect
         panel.contentView = hosting
 
@@ -137,12 +128,12 @@ final class PillWindowController: NSObject {
 
         super.init()
 
-        model.$phase
-            .removeDuplicates()
+        model.$phase.combineLatest(model.$liveText)
+            .removeDuplicates { $0.0 == $1.0 && $0.1 == $1.1 }
             .receive(on: DispatchQueue.main)
-            .sink { [weak self] phase in
-                guard let self else { return }
-                resize(to: Self.targetSize(for: phase, assistantReplyLength: assistantReplyBucket))
+            .sink { [weak self] _, _ in
+                guard let self, panel.isVisible else { return }
+                resize(to: currentSize())
             }
             .store(in: &cancellables)
         model.$assistant
@@ -156,6 +147,7 @@ final class PillWindowController: NSObject {
     }
 
     deinit {
+        motion?.invalidate()
         NotificationCenter.default.removeObserver(self)
     }
 
@@ -174,7 +166,9 @@ final class PillWindowController: NSObject {
     }
 
     @objc private func windowDidMove() {
-        guard !isProgrammaticMove else { return }
+        guard !isProgrammaticMove, NSEvent.pressedMouseButtons & 1 == 1 else { return }
+        motion?.invalidate()
+        targetFrame = nil
         // Przeciągnięcie przez użytkownika — zapamiętaj ŚRODEK i zapisz trwale.
         let frame = panel.frame
         let center = CGPoint(x: frame.midX, y: frame.midY)
@@ -184,12 +178,15 @@ final class PillWindowController: NSObject {
     }
 
     func show() {
-        resize(to: currentSize(), animated: false)
+        resize(to: currentSize(), animated: panel.isVisible)
         panel.orderFrontRegardless() // NIGDY makeKeyAndOrderFront — to by aktywowało panel
     }
 
     func hide() {
+        motion?.invalidate()
+        targetFrame = nil
         panel.orderOut(nil)
+        panel.alphaValue = 1
     }
 
     /// Numer okna dla `screencapture -l` — do zrzutów pilla w trybie demo.
@@ -251,11 +248,46 @@ final class PillWindowController: NSObject {
                            y: max(visible.minY, min(y, visible.maxY - size.height)),
                            width: width, height: size.height)
 
-        isProgrammaticMove = true
+        let confirming = model.phase == .inserted
+        if targetFrame == frame && panel.alphaValue == 1 { return }
+        motion?.invalidate()
+        targetFrame = frame
+        panel.alphaValue = 1
+        let movingText = model.phase == .transcribing || model.phase == .finalizing
+        guard animated, movingText || confirming, !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion else {
+            apply(frame)
+            return
+        }
 
-        // No competing AppKit/SwiftUI geometry animations or delayed move callbacks.
+        // Retarget from the current frame when a partial is revised mid-flight.
+        let start = panel.frame
+        let started = CACurrentMediaTime()
+        let duration = confirming ? 0.3 : 0.24
+        let timer = Timer(timeInterval: 1.0 / 60, repeats: true) { [weak self] timer in
+            guard let self else { timer.invalidate(); return }
+            let elapsed = CACurrentMediaTime() - started
+            let t = min(1, max(0, (elapsed - (confirming ? 0.1 : 0)) / duration))
+            let eased = t * t * (3 - 2 * t)
+            if panel.frame != frame {
+                func blend(_ a: CGFloat, _ b: CGFloat) -> CGFloat { (a + (b - a) * eased).rounded() }
+                apply(t == 1 ? frame : NSRect(x: blend(start.minX, frame.minX), y: blend(start.minY, frame.minY),
+                                              width: blend(start.width, frame.width), height: blend(start.height, frame.height)))
+            }
+            if confirming {
+                let remaining = Self.confirmationDuration - elapsed
+                panel.alphaValue = max(0, min(1, remaining / 0.18))
+                if remaining <= 0 { timer.invalidate() }
+            } else if t == 1 {
+                timer.invalidate()
+            }
+        }
+        motion = timer
+        RunLoop.main.add(timer, forMode: .common)
+    }
+
+    private func apply(_ frame: NSRect) {
+        isProgrammaticMove = true
         panel.setFrame(frame, display: true)
-        hosting.frame = NSRect(origin: .zero, size: frame.size)
         isProgrammaticMove = false
     }
 }

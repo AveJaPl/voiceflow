@@ -162,7 +162,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         var tick = 0
         var frame = 0
-        let words = "Dzień dobry, chciałbym dzisiaj porozmawiać o planach na przyszły tydzień".split(separator: " ")
+        let words = """
+        Dzień dobry, chciałbym dzisiaj porozmawiać o planach na przyszły tydzień.
+        W poniedziałek omówimy projekt i ustalimy termin spotkania. We wtorek
+        przejdziemy przez wszystkie uwagi od zespołu, a w środę wyślę gotową wersję.
+        Daj proszę znać, czy taki plan Ci odpowiada.
+        """.split(whereSeparator: \.isWhitespace)
         // Klatki do katalogu z argumentu `--frames <dir>` (co ~0,7 s) — jedyny
         // sposób, żeby agent bez zgody na nagrywanie ekranu zobaczył pill.
         let framesDir = CommandLine.arguments.firstIndex(of: "--frames")
@@ -185,17 +190,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 let syllable = Int(seconds * 5.5)
                 let inSyllable = (seconds * 5.5 - Double(syllable)) < 0.55
                 model.audioLevel = inSyllable ? Float.random(in: 0.04...0.14) : 0.006
-                let shown = min(words.count, Int((seconds - 3) * 2.2))
+                let shown = min(words.count, Int((seconds - 3) * 8.5))
                 if shown > 0 {
                     model.liveText = words.prefix(shown).joined(separator: " ")
                     if model.phase == .listening { model.phase = .transcribing }
                 }
-            case ..<10.5:
-                model.audioLevel = 0
-                model.finalizingDetail = "Przepisuję"
-                if model.phase != .finalizing { model.phase = .finalizing }
             case ..<12:
-                model.finalizingDetail = "Wygładzam"
+                model.audioLevel = 0
+                if model.phase != .finalizing { model.phase = .finalizing }
             case ..<13:
                 if model.phase != .inserted { model.phase = .inserted }
             case ..<20:
@@ -386,9 +388,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 if !utteranceText.isEmpty, self.pillController.model.phase == .listening {
                     self.pillController.model.phase = .transcribing
                 }
-            }
-            controller.onFinalizingDetail = { [weak self] detail in
-                self?.pillController.model.finalizingDetail = detail
             }
             controller.onAudioLevel = { [weak self] level in
                 self?.pillController.model.audioLevel = level
@@ -768,7 +767,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             pillHideWorkItem?.cancel()
             assistant.userStartedSpeaking()
             pillController.model.audioLevel = 0
-            pillController.model.finalizingDetail = ""
+            pillController.model.liveText = ""
             pillController.model.phase = .arming
             pillController.model.armTrigger += 1
             pillController.show()
@@ -794,7 +793,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 // i tak już stoi w polu.
                 pillController.model.phase = .inserted
                 pillController.show()
-                schedulePillHide(after: 0.7)
+                schedulePillHide(after: PillWindowController.confirmationDuration)
             } else {
                 pillController.model.resultText = lastFullText
                 pillController.model.phase = .result

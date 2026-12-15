@@ -249,7 +249,7 @@ final class CloudSpeechEngine: SpeechEngine {
                     guard self.isFeeding, self.previewEnabled, self.generation == session else { return }
                     self.finalizedPreviews[index] = text
                     while let next = self.finalizedPreviews.removeValue(forKey: self.nextPreviewChunk) {
-                        self.previewPrefix = String((self.previewPrefix + " " + next).suffix(180))
+                        self.previewPrefix = Self.join([self.previewPrefix, next])
                         self.nextPreviewChunk += 1
                     }
                     self.publishPreview()
@@ -283,6 +283,9 @@ final class CloudSpeechEngine: SpeechEngine {
     }
 
     private func publishPreview() {
+        // Keep the last complete preview on screen until all earlier sections
+        // are ready. A fast partial from the next section must not erase them.
+        guard nextPreviewChunk == chunkTasks.count else { return }
         let text = [previewPrefix, previewTail].filter { !$0.isEmpty }.joined(separator: " ")
         if !text.isEmpty { continuation?.yield(.volatile(text)) }
     }

@@ -93,22 +93,25 @@ struct FlowSettingsSections: View {
             VFHint("Codex pracuje w ~/Library/Application Support/VoiceFlow/agent-workspace i ma polecenie, żeby nie wysyłać, nie płacić i nie kasować bez wyraźnej prośby. Postęp widać w karcie asystenta; Esc przerywa.")
         }
 
-        VFSection(title: "Agent na żywo", subtitle: "Słucha cały czas, odpowiada głosem i sam klika na Macu. Menu → Agent na żywo (⌘L) albo „voice command, nasłuchuj”.") {
+        VFSection(title: "Agent na żywo", subtitle: "Wybierz „Agent na żywo” w menu (⌘L) albo powiedz „voice command, nasłuchuj”. Mikrofon pozostanie włączony do zakończenia nasłuchu.") {
+            VFHint("Powiedz „stop” albo naciśnij Esc, żeby przerwać bieżącą akcję. Aby wyłączyć nasłuch, powiedz „przestań słuchać” albo zamknij kartę przyciskiem ×.")
             VFChoiceList(
                 options: [
-                    (value: "claude-haiku-5-5", label: "Rozmowa i klikanie: Claude Haiku 5.5 — najszybciej (zalecane)"),
-                    (value: "claude-sonnet-5-5", label: "Rozmowa i klikanie: Claude Sonnet 5.5 — pewniej, wolniej"),
+                    (value: "claude-haiku-5-5", label: "Rozmowa i sterowanie Makiem · Haiku 5.5"),
+                    (value: "claude-sonnet-5-5", label: "Rozmowa i sterowanie Makiem · Sonnet 5.5"),
                 ],
                 selection: $liveFastModel
             )
             VFChoiceList(
                 options: [
-                    (value: "claude-opus-5-5", label: "Trudne pytania: Claude Opus 5.5 (zalecane)"),
-                    (value: "claude-sonnet-5-5", label: "Trudne pytania: Claude Sonnet 5.5 — szybciej"),
+                    (value: "claude-opus-5-5", label: "Analiza · Opus 5.5"),
+                    (value: "claude-sonnet-5-5", label: "Analiza · Sonnet 5.5"),
                 ],
                 selection: $liveDeepModel
             )
-            VFHint("Agent czyta okno przez Dostępność i podświetla to, w co klika. Mów normalnie; gdy zaczniesz mówić, agent milknie. „Stop” albo Esc przerywa akcję, „przestań słuchać” wyłącza nasłuch. Długie zadania oddaje Codexowi w tle, a na prośbę „włącz Skydive” przełącza na Skydive w aplikacji ChatGPT (wymaga najnowszej wersji ChatGPT i planu Pro). Audio wypowiedzi idzie do transkrypcji OpenAI, a tekst i lista elementów ekranu do Claude.")
+            VFHint("Whisper rozpoznaje mowę na Macu. Claude otrzymuje tekst i informacje o elementach ekranu. ElevenLabs czyta odpowiedzi na głos.")
+            VFHint("Claude Code korzysta z Twojej subskrypcji Claude bez klucza API. Zadania w tle wykonuje Codex w ramach subskrypcji ChatGPT.")
+            VFHint("Powiedz „włącz Skydive”, żeby przekazać sterowanie aplikacji ChatGPT. Potrzebujesz aktualnej wersji aplikacji i planu Pro.")
         }
 
         VFSection(title: "Głos asystenta") {

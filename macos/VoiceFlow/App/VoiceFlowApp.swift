@@ -340,8 +340,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     @objc private func openAssistant() {
-        if live.isRunning { live.stop() }
-        assistant.open()
+        if assistant.isConversationActive { assistant.close() }
+        live.start(listen: false)
     }
 
     @objc private func runInjectionSelfTest() {
@@ -549,11 +549,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         pillController.model.assistant = assistant.model
         sessionController?.onAssistantCommand = { [weak self] command in
             guard let self else { return }
-            // W trybie na żywo „voice command …” ze skrótu idzie do agenta.
-            if live.isRunning { live.handleCommand(command) } else { assistant.handle(command) }
+            // Każde polecenie głosowe idzie do agenta na subskrypcji Claude
+            // (Claude Code), nie do starego asystenta na kluczu API. Bez
+            // nasłuchu agent działa „na skrót” i sam się zamyka po ciszy.
+            if LiveAgentController.isStartPhrase(command) {
+                live.start()
+                return
+            }
+            if !live.isRunning { live.start(listen: false) }
+            live.handleCommand(command)
         }
         sessionController?.isAssistantConversationActive = { [weak self] in
-            self?.assistant.isConversationActive ?? false
+            guard let self else { return false }
+            // Karta agenta „na skrót” otwarta: kolejne przytrzymanie skrótu to odpowiedź.
+            return assistant.isConversationActive || (live.isRunning && !live.isListening)
         }
         assistant.onActiveChanged = { [weak self] active in
             guard let self else { return }
@@ -676,6 +685,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let monitor = HotkeyMonitor(keyCode: CGKeyCode(code))
         monitor.onPressed = { [weak self] _ in
             guard let self, let session = sessionController else { return }
+            if !live.isRunning { live.start(listen: false) }
             session.nextUtteranceForAssistant = true
             session.beginUtterance()
         }
@@ -847,6 +857,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// timera schowania, który dopiero co ustawił `.done`, inaczej karta wyniku
     /// znika w tej samej klatce, w której się pojawia.
     private func updatePill(for state: SessionController.State) {
+        // Agent „na skrót”: karta zostaje, dyktowanie zmienia tylko jej stan.
+        if live.isRunning, !live.isListening {
+            switch state {
+            case .arming, .listening:
+                pillHideWorkItem?.cancel()
+                live.pushToTalkBegan()
+                pillController.model.phase = .assistant
+                pillController.show()
+                return
+            case .finalizing:
+                live.pushToTalkFinalizing()
+                return
+            case .done:
+                live.pushToTalkEnded()
+                return
+            case .idle:
+                return
+            case .error:
+                break
+            }
+        }
         // Rozmowa z asystentem: karta zostaje na ekranie, dyktowanie zmienia
         // tylko jej stopkę (fala w trakcie mówienia, „Myślę” po puszczeniu).
         if assistant.isConversationActive || (sessionController?.nextUtteranceForAssistant ?? false) {

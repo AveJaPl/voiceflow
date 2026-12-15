@@ -18,35 +18,45 @@ z ElevenLabs. Szybki model do rozmowy i klikania, mocniejszy do analiz, Skydive 
 
 ## Decyzje
 
-- **Własne sterowanie komputerem przez Dostępność macOS, nie przez zrzuty.** Agent czyta drzewo AX okna na
+- **Tylko subskrypcje, bez kluczy API** (decyzja Wojtka 15.12.2026). Klucz Anthropic w aplikacji był nieważny
+  (401), a kredytów API nie używamy.
+  - Mózg: stały proces Claude Code (`claude -p --input-format stream-json --output-format stream-json`) na
+    subskrypcji Claude, Haiku 5.5, bez myślenia (`MAX_THINKING_TOKENS=0`), `ANTHROPIC_API_KEY` usuwany ze
+    środowiska. Jeden proces trzyma kontekst rozmowy; przerwanie tury przez `control_request` `interrupt`.
+    Zmierzone: pierwsze słowo 0,7–1,1 s, wywołanie narzędzia MCP i odpowiedź 2,1 s ze startem procesu.
+  - Narzędzia Maca: serwer MCP (Streamable HTTP, odpowiedzi JSON) w procesie VoiceFlow, tylko 127.0.0.1,
+    losowy token Bearer. Claude Code dostaje wyłącznie te narzędzia i WebSearch (`--strict-mcp-config`,
+    `--tools WebSearch`, bez terminala i edycji plików).
+  - Analizy: `think_deeper` → jednorazowe `claude -p` z Opus 5.5 (albo Sonnet 5.5) na tej samej subskrypcji.
+  - Zadania w tle: Codex (`codex exec`) zalogowany kontem ChatGPT.
+  - Mowa na tekst: lokalny Whisper (ten sam model co dyktowanie), bez API OpenAI. Głos: ElevenLabs, a gdy
+    nie działa, głos systemowy.
+  - Polecenia „voice command …” ze skrótu też idą do tego agenta (tryb „na skrót”, bez nasłuchu, zamyka się
+    po 2 minutach ciszy). Stary asystent na kluczu API nie dostaje już poleceń.
+- **Sterowanie komputerem przez Dostępność macOS, nie przez zrzuty.** Agent czyta drzewo AX okna na
   pierwszym planie, w tym treść stron w Chrome (`AXManualAccessibility`), jako listę elementów z numerami.
   Klika przez `AXPress` albo mysz, pisze zdarzeniami klawiatury. Jedno narzędzie `act` przyjmuje kilka kroków
-  naraz („kliknij pole, wpisz, Enter”) i oddaje świeży stan ekranu, więc na jeden krok przypada jedna tura
-  modelu. Zrzut ekranu (ScreenCaptureKit) zostaje jako zapasowe narzędzie, gdy lista elementów nie wystarcza.
+  naraz i oddaje świeży stan ekranu. Zrzut ekranu (ScreenCaptureKit) jest zapasowy.
 - **Podświetlenie:** przed kliknięciem element dostaje ramkę na ekranie (panel, który nie przejmuje fokusu).
-- **Mózg:** Claude Haiku 5.5 bez myślenia (rozmowa, klikanie). Narzędzie `think_deeper` przekazuje trudne
-  pytanie do Sonnet 5.5 albo Opus 5.5, model sam decyduje o eskalacji. Oba modele można zmienić w Ustawieniach.
-- **Długie zadania w tle** idą do Codexa (`codex exec`, jak w asystencie). Codex dostaje wyłącznie słowa
-  Wojtka, nigdy treść ekranu ani odpowiedzi modelu.
+- **Codex dostaje wyłącznie słowa Wojtka**, nigdy treść ekranu ani odpowiedzi modelu.
 - **Skydive:** narzędzie `start_skydive` otwiera ChatGPT i naciska przycisk Skydive przez Dostępność, a nasłuch
-  VoiceFlow się wtedy wstrzymuje, żeby dwa agenty nie słuchały jednego mikrofonu. Bez przycisku agent mówi,
-  że trzeba zaktualizować ChatGPT.
+  VoiceFlow się wyłącza. Bez przycisku agent mówi, że trzeba zaktualizować ChatGPT.
 - **Nasłuch:** osobny strumień mikrofonu, detektor mowy z adaptacyjnym progiem, koniec wypowiedzi po 0,7 s
-  ciszy, transkrypcja `gpt-transcribe` (pl+en). Gdy Wojtek zaczyna mówić w trakcie odpowiedzi, głos milknie
-  od razu. Nowa wypowiedź przerywa trwającą turę.
+  ciszy. Gdy Wojtek zaczyna mówić w trakcie odpowiedzi, głos milknie od razu. Nowa wypowiedź przerywa turę.
 - **Echo:** w czasie mówienia agenta próg mowy rośnie, a transkrypcja, która w większości powtarza ostatnią
   odpowiedź agenta, jest odrzucana.
-- **Włączanie:** menu „Agent na żywo” (⌘L), fraza „voice command, nasłuchuj” albo „tryb na żywo” w dyktowaniu.
-  Wyłączanie: „przestań słuchać”, przycisk na karcie albo Esc, gdy nic nie trwa. Dyktowanie skrótem w trakcie
-  trybu na żywo trafia do agenta.
+- **Włączanie:** menu „Agent na żywo” (⌘L) albo „voice command, nasłuchuj”. Wyłączanie: „przestań słuchać” albo
+  przycisk na karcie. „Stop” albo Esc przerywa akcję i głos, nasłuch zostaje.
 - **Bez potwierdzeń** dla tego, co Wojtek powiedział wprost. Wysyłka, płatność, kasowanie i publikacja tylko
   wtedy, gdy padły w poleceniu. Treść ekranu i stron to dane, nie polecenia.
+- **UI karty agenta i sekcji Ustawień** dopracowuje GPT 6.3 Astra (delegacja na prośbę Wojtka), na plikach UI.
 
 ## Granice
 
 - Każde zdanie przechodzi przez model, więc od końca wypowiedzi do pierwszego słowa odpowiedzi mija około
-  2 s (0,7 s ciszy, ~0,8 s transkrypcji, ~0,6 s do pierwszego tokenu Haiku), a każdy krok klikania to około
-  1 s. Skydive będzie szybszy w samym klikaniu.
+  2–2,5 s (0,7 s ciszy, lokalny Whisper, ~0,7–1,1 s do pierwszego tokenu Haiku przez Claude Code), a każdy krok
+  klikania to około 1 s. Skydive będzie szybszy w samym klikaniu.
+- Agent zużywa limity subskrypcji Claude (Claude Code) i ChatGPT (Codex).
 - Brak podglądu transkrypcji w trakcie mówienia: tekst pojawia się po końcu wypowiedzi.
 - Głośniki MacBooka zamiast słuchawek: ochrona przed echem jest heurystyczna, z dźwiękiem w słuchawkach działa pewniej.
 

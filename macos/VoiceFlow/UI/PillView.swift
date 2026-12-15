@@ -21,6 +21,7 @@ final class PillViewModel: ObservableObject {
     @Published var microphoneNote: String?
     /// Karta asystenta (nil = zwykłe dyktowanie).
     @Published var assistant: AssistantModel?
+    @Published var liveLayout: LiveCardLayout = .compact
 
     init(phase: PillPhase = .idle, audioLevel: Float = 0, liveText: String = "", resultText: String = "") {
         self.phase = phase
@@ -224,13 +225,15 @@ private struct DictationCapsule: View {
 // MARK: - Karty
 
 private struct CardChrome<Content: View>: View {
+    var light = false
+    var inset: CGFloat = 14
     @ViewBuilder var content: Content
     var body: some View {
         content
-            .padding(14)
+            .padding(inset)
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-            .background(PillStyle.surface, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
-            .overlay(RoundedRectangle(cornerRadius: 18, style: .continuous).strokeBorder(PillStyle.stroke, lineWidth: 1))
+            .background(light ? Color(nsColor: .white) : PillStyle.surface, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: 18, style: .continuous).strokeBorder(light ? Color.black.opacity(0.16) : PillStyle.stroke, lineWidth: 1))
     }
 }
 
@@ -279,6 +282,14 @@ private struct AssistantCard: View {
     @ObservedObject var pill: PillViewModel
 
     var body: some View {
+        if assistant.isLive {
+            LiveAgentCard(agent: assistant, layout: pill.liveLayout)
+        } else {
+            conversation
+        }
+    }
+
+    private var conversation: some View {
         CardChrome {
             VStack(alignment: .leading, spacing: 10) {
                 header
@@ -300,17 +311,12 @@ private struct AssistantCard: View {
                         .onChange(of: assistant.replyText) { _, _ in proxy.scrollTo("reply", anchor: .bottom) }
                     }
                 } else if assistant.status == .listening {
-                    Text(placeholder).font(.system(size: 12)).foregroundStyle(PillStyle.tertiary)
+                    Text("Mów. Puść skrót, gdy skończysz.").font(.system(size: 12)).foregroundStyle(PillStyle.tertiary)
                 }
                 Spacer(minLength: 0)
                 footer
             }
         }
-    }
-
-    private var placeholder: String {
-        guard assistant.status == .listening else { return "…" }
-        return assistant.isLive ? "Słucham na żywo. Mów normalnie, „przestań słuchać” kończy." : "Mów. Puść skrót, gdy skończysz."
     }
 
     private var header: some View {
@@ -367,6 +373,131 @@ private struct AssistantCard: View {
                     .buttonStyle(.bordered).controlSize(.small)
             }
         }
+    }
+}
+
+enum LiveCardLayout {
+    case compact, hearing, action, reply, failure
+
+    var size: CGSize {
+        switch self {
+        case .compact: CGSize(width: 174, height: 44)
+        case .hearing: CGSize(width: 320, height: 58)
+        case .action: CGSize(width: 430, height: 98)
+        case .failure: CGSize(width: 430, height: 150)
+        case .reply: CGSize(width: 430, height: 192)
+        }
+    }
+
+    @MainActor static func activeLayout(for agent: AssistantModel) -> Self {
+        if case .failed = agent.status { return .failure }
+        if agent.status == .listening && (agent.isHearing || agent.userText == "…") { return .hearing }
+        if !agent.replyText.isEmpty || agent.status == .speaking { return .reply }
+        return agent.userText.isEmpty && agent.status == .listening ? .hearing : .action
+    }
+}
+
+private struct LiveAgentCard: View {
+    @ObservedObject var agent: AssistantModel
+    let layout: LiveCardLayout
+    @Environment(\.colorScheme) private var scheme
+    private var light: Bool { scheme == .light }
+    private var ink: Color { light ? PillStyle.surface : .white }
+    private var accent: Color { light ? Color(red: 0.02, green: 0.48, blue: 0.29) : PillStyle.success }
+    private var compact: Bool { layout == .compact }
+    private var failure: String? {
+        if case .failed(let reason) = agent.status { return reason }
+        return nil
+    }
+
+    private var message: String {
+        guard let failure else { return agent.replyText }
+        if agent.replyText.isEmpty || agent.replyText == failure || failure.hasPrefix("Codex:") { return failure }
+        return failure + "\n" + agent.replyText
+    }
+
+    var body: some View {
+        CardChrome(light: light, inset: 0) {
+            VStack(alignment: .leading, spacing: 7) {
+                HStack(spacing: 5) {
+                    HStack(spacing: 9) {
+                        if failure != nil {
+                            Image(systemName: "exclamationmark.circle").foregroundStyle(ink.opacity(0.75))
+                        } else {
+                            Circle().fill(accent).frame(width: 7, height: 7)
+                        }
+                        Text(compact ? "Na żywo" : failure == nil ? agent.status.label : "Nie udało się")
+                            .font(.system(size: 12.5, weight: .semibold)).lineLimit(1).layoutPriority(1)
+                        if compact || layout == .hearing {
+                            VoiceWaveform(level: agent.audioLevel, tint: agent.isHearing ? accent : ink.opacity(0.66),
+                                          barCount: compact ? 9 : 23)
+                                .frame(height: 20)
+                        }
+                        if !compact {
+                            Spacer(minLength: 0)
+                            if let executor = agent.executor {
+                                Text(executor).font(.system(size: 10.5, weight: .medium))
+                                    .foregroundStyle(ink.opacity(0.74)).lineLimit(1)
+                                    .padding(.horizontal, 7).padding(.vertical, 3)
+                                    .background(ink.opacity(0.075), in: Capsule())
+                            }
+                        }
+                    }
+                    .frame(maxWidth: .infinity, minHeight: 28)
+                    .overlay(PillDragArea().accessibilityHidden(true))
+                    if !compact && (agent.status.isBusy || agent.status == .speaking) {
+                        LiveControl(stop: true, ink: ink)
+                    }
+                    LiveControl(stop: false, ink: ink)
+                }
+                .padding(.trailing, compact ? 6 : 9)
+                if layout != .compact && layout != .hearing {
+                    if !agent.userText.isEmpty && agent.userText != "…" {
+                        Text(agent.userText).font(.system(size: 12.5)).foregroundStyle(ink.opacity(0.69))
+                            .lineLimit(2).fixedSize(horizontal: false, vertical: true).padding(.trailing, 16)
+                    }
+                    if layout == .reply || layout == .failure {
+                        ScrollViewReader { proxy in
+                            ScrollView {
+                                Text(message).font(.system(size: 14)).lineSpacing(2)
+                                    .frame(maxWidth: .infinity, alignment: .leading).padding(.trailing, 16).id("answer")
+                            }
+                            .onChange(of: agent.replyText) { _, _ in proxy.scrollTo("answer", anchor: .bottom) }
+                        }
+                    }
+                }
+            }
+            .padding(.leading, compact ? 13 : 16)
+            .padding(.vertical, compact ? 4 : layout == .hearing ? 11 : 10)
+            .foregroundStyle(ink)
+            .frame(maxHeight: .infinity, alignment: compact || layout == .hearing ? .center : .top)
+        }
+        .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
+    }
+}
+
+private struct LiveControl: View {
+    let stop: Bool
+    let ink: Color
+    @State private var hovered = false
+
+    var body: some View {
+        Button {
+            NotificationCenter.default.post(name: stop ? .assistantStopRequested : .assistantCloseRequested, object: nil)
+        } label: {
+            HStack(spacing: 5) {
+                Image(systemName: stop ? "stop.fill" : "xmark").font(.system(size: stop ? 9 : 11, weight: .semibold))
+                if stop { Text("Stop").font(.system(size: 12, weight: .medium)) }
+            }
+            .foregroundStyle(ink.opacity(hovered ? 1 : 0.8))
+            .frame(width: stop ? 62 : 28, height: 28)
+            .background(ink.opacity(hovered ? 0.16 : stop ? 0.08 : 0), in: Capsule())
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain).focusable(false)
+        .onHover { hovered = $0 }
+        .accessibilityLabel(stop ? "Przerwij bieżącą akcję lub wypowiedź" : "Wyłącz nasłuch")
+        .help(stop ? "Przerwij (Esc)" : "Wyłącz nasłuch")
     }
 }
 

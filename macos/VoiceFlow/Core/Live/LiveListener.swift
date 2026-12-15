@@ -11,6 +11,8 @@ final class LiveListener {
     var onSpeechStarted: (@MainActor () -> Void)?
     var onUtterance: (@MainActor ([Float]) -> Void)?
     var onDiscarded: (@MainActor () -> Void)?
+    /// Poziom mikrofonu 0…1 (~15 razy na sekundę) do wskaźnika na karcie.
+    var onLevel: (@MainActor (Float) -> Void)?
 
     private let capture = AudioCapture()
     private let queue = DispatchQueue(label: "pl.programo.voiceflow.live", qos: .userInitiated)
@@ -19,6 +21,8 @@ final class LiveListener {
     private var detector = LiveVoiceDetector()
     private var muted = false
     private var feeding = false
+    private var levelSamples = 0
+    private var levelPeak: Float = 0
 
     private(set) var isRunning = false
 
@@ -64,6 +68,15 @@ final class LiveListener {
 
     private func feed(_ samples: [Float]) {
         guard feeding, !muted else { return }
+        // Wskaźnik: szczyt RMS z ~66 ms, przeskalowany tak, że zwykła mowa to ~0,6–0,9.
+        levelPeak = max(levelPeak, LiveVoiceDetector.rms(samples))
+        levelSamples += samples.count
+        if levelSamples >= 1_056 {
+            let level = min(1, (levelPeak * 9).squareRoot())
+            levelSamples = 0
+            levelPeak = 0
+            Task { @MainActor [weak self] in self?.onLevel?(level) }
+        }
         switch detector.feed(samples) {
         case .none:
             break

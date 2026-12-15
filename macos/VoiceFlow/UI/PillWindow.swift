@@ -103,12 +103,18 @@ final class PillWindowController: NSObject {
         case .result: return NSSize(width: 380, height: 176)
         case .error: return NSSize(width: 360, height: 92)
         case .assistant:
+            if livePanel { return model.liveLayout.size }
             return NSSize(width: 460, height: assistantReplyBucket == 0 ? 118 : assistantReplyBucket < 160 ? 176 : 248)
         default: return Self.compact
         }
     }
 
+    private var livePanel: Bool {
+        MainActor.assumeIsolated { model.assistant?.isLive == true }
+    }
+    private var collapse: DispatchWorkItem?
     private var assistantReplyBucket = 0
+    private var modeCancellable: AnyCancellable?
     private var assistantCancellable: AnyCancellable?
 
     init(model: PillViewModel = PillViewModel(), defaults: UserDefaults = .standard) {
@@ -141,7 +147,7 @@ final class PillWindowController: NSObject {
             .store(in: &cancellables)
         model.$assistant
             .receive(on: DispatchQueue.main)
-            .sink { [weak self] assistant in MainActor.assumeIsolated { self?.observeAssistant(assistant) } }
+            .sink { [weak self] assistant in MainActor.assumeIsolated { self?.observeMode(assistant) } }
             .store(in: &cancellables)
 
         NotificationCenter.default.addObserver(
@@ -154,9 +160,29 @@ final class PillWindowController: NSObject {
         NotificationCenter.default.removeObserver(self)
     }
 
-    /// Długość odpowiedzi asystenta w trzech przedziałach — zmiana przedziału
-    /// zmienia wysokość karty.
+    // A one-shot session can switch to continuous listening without replacing its model.
+    @MainActor private func observeMode(_ assistant: AssistantModel?) {
+        observeAssistant(assistant)
+        modeCancellable = assistant?.$isLive.removeDuplicates().dropFirst()
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self, weak assistant] _ in self?.observeAssistant(assistant) }
+    }
+
     @MainActor private func observeAssistant(_ assistant: AssistantModel?) {
+        collapse?.cancel()
+        model.liveLayout = .compact
+        if let assistant, assistant.isLive {
+            // Meter samples must never restart the idle delay or resize the panel.
+            assistantCancellable = assistant.$status.removeDuplicates().combineLatest(
+                assistant.$isHearing.removeDuplicates(), assistant.$userText.removeDuplicates(), assistant.$replyText.map(\.isEmpty).removeDuplicates()
+            )
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self, weak assistant] _ in
+                guard let self, let assistant, model.assistant === assistant else { return }
+                updateLiveLayout(assistant)
+            }
+            return
+        }
         assistantCancellable = assistant?.$replyText
             .map { $0.isEmpty ? 0 : $0.count < 160 ? 1 : 200 }
             .removeDuplicates()
@@ -166,6 +192,25 @@ final class PillWindowController: NSObject {
                 assistantReplyBucket = bucket
                 if model.phase == .assistant { resize(to: currentSize()) }
             }
+    }
+
+    @MainActor private func updateLiveLayout(_ agent: AssistantModel) {
+        collapse?.cancel()
+        let quiet = agent.status == .listening && !agent.isHearing && agent.userText != "…"
+        if !quiet {
+            model.liveLayout = .activeLayout(for: agent)
+        } else if agent.userText.isEmpty && agent.replyText.isEmpty {
+            model.liveLayout = .compact
+        }
+        if model.phase == .assistant { resize(to: currentSize()) }
+        guard (quiet || agent.status == .done), model.liveLayout != .compact else { return }
+        let work = DispatchWorkItem { [weak self, weak agent] in
+            guard let self, let agent, model.assistant === agent else { return }
+            model.liveLayout = .compact
+            if model.phase == .assistant { resize(to: currentSize()) }
+        }
+        collapse = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 4, execute: work)
     }
 
     @objc private func windowDidMove() {
@@ -257,7 +302,8 @@ final class PillWindowController: NSObject {
         targetFrame = frame
         panel.alphaValue = 1
         let movingText = model.phase == .transcribing || model.phase == .finalizing
-        guard animated, movingText || confirming, !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion else {
+        let live = model.phase == .assistant && livePanel
+        guard animated, movingText || confirming || live, !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion else {
             apply(frame)
             return
         }
@@ -265,7 +311,7 @@ final class PillWindowController: NSObject {
         // Retarget from the current frame when a partial is revised mid-flight.
         let start = panel.frame
         let started = CACurrentMediaTime()
-        let duration = confirming ? 0.3 : 0.18
+        let duration = confirming || live ? 0.3 : 0.18
         let timer = Timer(timeInterval: 1.0 / 60, repeats: true) { [weak self] timer in
             guard let self else { timer.invalidate(); return }
             let elapsed = CACurrentMediaTime() - started

@@ -154,3 +154,103 @@ final class LiveAgentTests: XCTestCase {
         XCTAssertFalse(SkydiveHandoff.isSkydiveLabel("Voice mode"))
     }
 }
+
+/// Rdzeń mózgu na subskrypcji: parser strumienia Claude Code, HTTP serwera
+/// narzędzi i czyszczenie tekstu z Whispera.
+@MainActor
+final class LiveBrainParsingTests: XCTestCase {
+    func testStreamParsing() {
+        let text: [String: Any] = ["type": "stream_event", "event": ["type": "content_block_delta", "index": 0,
+                                                                      "delta": ["type": "text_delta", "text": "Już otwieram."]]]
+        XCTAssertEqual(ClaudeCodeSession.parse(text), .text("Już otwieram."))
+        let tool: [String: Any] = ["type": "stream_event", "event": ["type": "content_block_start", "index": 1,
+                                                                      "content_block": ["type": "tool_use", "name": "mcp__voiceflow__act", "id": "x"]]]
+        XCTAssertEqual(ClaudeCodeSession.parse(tool), .toolStarted("act"))
+        XCTAssertEqual(ClaudeCodeSession.parse(["type": "result", "subtype": "success", "is_error": false, "result": "ok"]),
+                       .turnFinished(interrupted: false, error: nil))
+        XCTAssertEqual(ClaudeCodeSession.parse(["type": "result", "subtype": "error_during_execution", "is_error": true]),
+                       .turnFinished(interrupted: true, error: "error_during_execution"))
+        XCTAssertNil(ClaudeCodeSession.parse(["type": "system", "subtype": "init"]))
+    }
+
+    func testArgumentsUseSubscriptionAndOnlyOurTools() {
+        let arguments = ClaudeCodeSession.arguments(for: .init(model: "claude-haiku-5-5", systemPrompt: "x", mcpURL: "http://127.0.0.1:1/mcp",
+                                                              mcpToken: "t", workingDirectory: URL(fileURLWithPath: "/tmp")))
+        XCTAssertTrue(arguments.contains("--strict-mcp-config"))
+        XCTAssertEqual(arguments[arguments.firstIndex(of: "--tools")! + 1], "WebSearch")
+        XCTAssertTrue(arguments.contains("mcp__voiceflow__*"))
+        XCTAssertFalse(arguments.contains("--dangerously-skip-permissions"))
+        let config = arguments[arguments.firstIndex(of: "--mcp-config")! + 1]
+        XCTAssertTrue(config.contains("Bearer t"))
+    }
+
+    func testHTTPRequestParsingKeepsPipelinedRest() {
+        var buffer = Data("POST /mcp HTTP/1.1\r\nContent-Length: 2\r\nAuthorization: Bearer abc\r\n\r\n{}GET /x HTTP/1.1\r\n".utf8)
+        let request = HTTPRequest.parse(&buffer)
+        XCTAssertEqual(request?.method, "POST")
+        XCTAssertEqual(request?.header("Authorization"), "Bearer abc")
+        XCTAssertEqual(request?.body, Data("{}".utf8))
+        XCTAssertEqual(String(decoding: buffer, as: UTF8.self), "GET /x HTTP/1.1\r\n")
+        var partial = Data("POST /mcp HTTP/1.1\r\nContent-Length: 10\r\n\r\n{}".utf8)
+        XCTAssertNil(HTTPRequest.parse(&partial))
+    }
+
+    func testWhisperCleanup() {
+        XCTAssertEqual(LiveLocalTranscriber.clean(" [muzyka] Otwórz Chrome (śmiech) "), "Otwórz Chrome")
+        XCTAssertEqual(LiveLocalTranscriber.clean("[BLANK_AUDIO]"), "")
+    }
+
+    func testMCPToolsHaveSchemas() {
+        let tools = LiveAgentController.mcpTools
+        XCTAssertGreaterThanOrEqual(tools.count, 12)
+        XCTAssertTrue(tools.allSatisfy { $0.inputSchema["type"] as? String == "object" })
+    }
+}
+
+/// Prawdziwy Claude Code na subskrypcji + serwer narzędzi. Pomijany domyślnie:
+///   TEST_RUNNER_VOICEFLOW_LIVE=1 xcodebuild … test -only-testing:VoiceFlowTests/LiveClaudeCodeTests
+@MainActor
+final class LiveClaudeCodeTests: XCTestCase {
+    func testToolCallRoundTripAndInterrupt() async throws {
+        guard ProcessInfo.processInfo.environment["VOICEFLOW_LIVE"] == "1" else { throw XCTSkip("pomiar na żywo wyłączony") }
+        var calls: [String] = []
+        let server = LocalMCPServer(
+            tools: { [LocalMCPServer.Tool(name: "secret_word", description: "Zwraca tajne słowo dnia.",
+                                          inputSchema: ["type": "object", "properties": [String: Any]()])] },
+            handler: { name, _ in calls.append(name); return .text("PELIKAN") }
+        )
+        try server.start()
+        defer { server.stop() }
+        let session = ClaudeCodeSession()
+        var events: [ClaudeCodeSession.Event] = []
+        var text = ""
+        var finished = 0
+        var firstText: TimeInterval?
+        let started = Date()
+        session.onEvent = { event in
+            events.append(event)
+            if case .text(let piece) = event { text += piece; if firstText == nil { firstText = Date().timeIntervalSince(started) } }
+            if case .turnFinished(false, _) = event { finished += 1 }
+        }
+        try session.start(.init(model: "claude-haiku-5-5", systemPrompt: "Odpowiadaj po polsku, krótko.", mcpURL: server.url,
+                                mcpToken: server.token, workingDirectory: FileManager.default.temporaryDirectory.appendingPathComponent("vf-live-test")))
+        defer { session.stop() }
+        session.send("Użyj narzędzia secret_word i podaj samo słowo.")
+        let deadline = Date().addingTimeInterval(40)
+        while finished < 1, Date() < deadline { try await Task.sleep(nanoseconds: 100_000_000) }
+        print("LIVE: pierwszy tekst po \(firstText ?? -1) s, całość \(Date().timeIntervalSince(started)) s, tekst: \(text)")
+        XCTAssertEqual(calls, ["secret_word"])
+        XCTAssertTrue(text.uppercased().contains("PELIKAN"), text)
+        XCTAssertTrue(events.contains(.toolStarted("secret_word")))
+
+        // Przerwanie w trakcie długiej odpowiedzi, potem kolejna wiadomość.
+        text = ""
+        session.send("Wypisz liczby od 1 do 300 słownie, po przecinku.")
+        try await Task.sleep(nanoseconds: 2_500_000_000)
+        session.send("Stop. Napisz tylko słowo: PRZERWANE.")
+        let second = Date().addingTimeInterval(40)
+        while finished < 2, Date() < second { try await Task.sleep(nanoseconds: 100_000_000) }
+        print("LIVE: po przerwaniu: \(text.suffix(80))")
+        XCTAssertTrue(text.uppercased().contains("PRZERWANE"), String(text.suffix(200)))
+    }
+}

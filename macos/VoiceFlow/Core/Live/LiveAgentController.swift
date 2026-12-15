@@ -1,10 +1,12 @@
 import AppKit
 
-/// Agent na żywo: mikrofon słucha cały czas, każda wypowiedź idzie do
-/// szybkiego modelu (Haiku 5.5), który odpowiada głosem (ElevenLabs) i steruje
-/// Makiem przez Dostępność — patrzy na ekran, klika, pisze, podświetla.
-/// Trudne pytania eskaluje do Sonnet/Opus, długie zadania oddaje Codexowi,
-/// a na prośbę przekazuje sterowanie Skydive w aplikacji ChatGPT.
+/// Agent na żywo: mikrofon słucha cały czas, wypowiedź rozpoznaje lokalny
+/// Whisper, a odpowiada szybki model Claude (Haiku 5.5) przez Claude Code na
+/// subskrypcji — głosem (ElevenLabs) i działaniem: patrzy na ekran, klika,
+/// pisze i podświetla przez Dostępność (narzędzia z `LocalMCPServer`).
+/// Trudne pytania idą do Opus 5.5 (`claude -p`), długie zadania do Codexa na
+/// subskrypcji ChatGPT, a na prośbę sterowanie przejmuje Skydive w ChatGPT.
+/// Żadnych kluczy API do mózgu ani do rozpoznawania mowy.
 ///
 /// Plan i decyzje: `docs/plans/2026-12-15-agent-na-zywo.md`.
 @MainActor
@@ -12,10 +14,19 @@ final class LiveAgentController {
     let model = AssistantModel()
     var onRunningChanged: ((Bool) -> Void)?
     private(set) var isRunning = false
+    /// Nasłuch mikrofonu włączony (w trybie „na skrót” agent tylko odpowiada na polecenia).
+    private(set) var isListening = false
 
     private let listener = LiveListener()
-    private let client = AnthropicClient()
-    private let transcriber = OpenAITranscriber()
+    private let transcriber = LiveLocalTranscriber()
+    private let session = ClaudeCodeSession()
+    private lazy var tools = LocalMCPServer(
+        tools: { LiveAgentController.mcpTools },
+        handler: { [weak self] name, arguments in
+            guard let self else { return .text("Agent wyłączony.", isError: true) }
+            return await self.runTool(name, input: arguments)
+        }
+    )
     private let reader = ScreenReader()
     private let highlight = HighlightOverlay()
     private lazy var speech: SpeechOutput = {
@@ -34,16 +45,14 @@ final class LiveAgentController {
         effort: { FlowSettings.codexEffort }
     )
 
-    /// Historia rozmowy dla Claude, bloki dokładnie tak, jak wróciły z API.
-    private var messages: [AnthropicClient.Block] = []
     /// Słowa Wojtka — jedyny kontekst, jaki dostaje Codex (pełny dostęp do Maca).
     private var utterances: [String] = []
     /// Wyniki zadań w tle, dołączane do następnej wypowiedzi.
     private var notes: [String] = []
-    private var currentTask: Task<Void, Never>?
     private var transcribeChain: Task<Void, Never>?
-    /// Rośnie z każdą nową wypowiedzią; stara tura nie może już nic dopisać.
+    /// Rośnie z każdą nową wypowiedzią i przy „stop”; akcje starej tury przestają klikać.
     private var runToken = 0
+    private var turnInFlight = false
     /// Ostatnio wypowiedziane przez agenta zdania — do rozpoznania echa z głośnika.
     private var spokenLog = ""
     private var lastSpeechEnd = Date.distantPast
@@ -51,74 +60,123 @@ final class LiveAgentController {
     private var codexThreadID: String?
     private var stopAfterTurn = false
     private var turnStarted = Date()
+    private var currentRequest = ""
+    private var idleWork: DispatchWorkItem?
+    private var sessionModel = ""
     /// Agent właśnie klika albo pisze — jego własne klawisze nie są poleceniem Esc.
     private(set) var isActing = false
 
+    /// Bez nasłuchu (polecenia ze skrótu) agent zamyka się po tylu sekundach ciszy.
+    static let pushToTalkIdleSeconds: TimeInterval = 120
+    static let workspaceURL = FileManager.default.homeDirectoryForCurrentUser
+        .appendingPathComponent("Library/Application Support/VoiceFlow/live-agent", isDirectory: true)
+
     // MARK: - Włączanie
 
-    /// `listen: false` — bez mikrofonu (polecenia z `--live-text` albo ze skrótu).
+    /// `listen: false` — bez mikrofonu: polecenia ze skrótu („voice command …”) albo z `--live-text`.
     func start(listen: Bool = true) {
-        guard !isRunning else { return }
-        guard APIKeys.shared.hasKey(.anthropic) else {
-            showOnly(failure: "Agent na żywo potrzebuje klucza Anthropic (Ustawienia → Klucze API).")
+        if isRunning {
+            if listen, !isListening { Task { await startListening() } }
             return
         }
-        if listen {
-            guard APIKeys.shared.hasKey(.openAI) else {
-                showOnly(failure: "Nasłuch potrzebuje klucza OpenAI do transkrypcji (Ustawienia → Klucze API).")
-                return
-            }
-            listener.onSpeechStarted = { [weak self] in self?.speechStarted() }
-            listener.onUtterance = { [weak self] audio in self?.utteranceCaptured(audio) }
-            listener.onDiscarded = { [weak self] in self?.restoreIdleStatus() }
-            do {
-                try listener.start()
-            } catch {
-                showOnly(failure: "Nie udało się włączyć mikrofonu: \(error.localizedDescription)")
-                return
-            }
+        do {
+            try ensureBrain()
+        } catch {
+            showOnly(failure: error.localizedDescription)
+            return
         }
         isRunning = true
-        messages.removeAll()
         utterances.removeAll()
         notes.removeAll()
         model.isActive = true
-        model.isLive = true
+        model.isLive = listen
         model.userText = ""
-        model.replyText = listen ? "Słucham. Mów normalnie: „otwórz Chrome i wyszukaj…”. „Przestań słuchać” kończy." : ""
+        model.replyText = ""
         model.executor = Self.modelLabel(FlowSettings.liveFastModel)
-        model.status = .listening
+        model.status = listen ? .thinking : .listening
         onRunningChanged?(true)
-        DebugLog.write("Live", "agent na żywo włączony (mikrofon: \(listen ? "tak" : "nie"), model \(FlowSettings.liveFastModel))")
-        if listen, FlowSettings.assistantSpeaks { say("Słucham.") }
+        DebugLog.write("Live", "agent włączony (nasłuch: \(listen ? "tak" : "nie"), model \(FlowSettings.liveFastModel))")
+        if listen { Task { await startListening() } } else { scheduleIdleStop() }
+    }
+
+    /// Mózg: serwer narzędzi i proces Claude Code. Restart przy zmianie modelu.
+    private func ensureBrain() throws {
+        if tools.port == 0 { try tools.start() }
+        let wanted = FlowSettings.liveFastModel
+        if session.isRunning, sessionModel == wanted { return }
+        session.stop()
+        session.onEvent = { [weak self] event in self?.sessionEvent(event) }
+        try session.start(.init(model: wanted, systemPrompt: Self.systemPrompt(), mcpURL: tools.url,
+                                mcpToken: tools.token, workingDirectory: Self.workspaceURL))
+        sessionModel = wanted
+    }
+
+    private func startListening() async {
+        model.status = .thinking
+        model.replyText = "Ładuję rozpoznawanie mowy…"
+        do {
+            try await transcriber.load()
+        } catch {
+            model.status = .failed("Rozpoznawanie mowy niedostępne")
+            model.replyText = error.localizedDescription
+            return
+        }
+        guard isRunning, !isListening else { return }
+        listener.onSpeechStarted = { [weak self] in self?.speechStarted() }
+        listener.onUtterance = { [weak self] audio in self?.utteranceCaptured(audio) }
+        listener.onDiscarded = { [weak self] in self?.hearingEnded() }
+        listener.onLevel = { [weak self] level in self?.model.audioLevel = level }
+        do {
+            try listener.start()
+        } catch {
+            model.status = .failed("Mikrofon niedostępny")
+            model.replyText = error.localizedDescription
+            return
+        }
+        isListening = true
+        idleWork?.cancel()
+        model.isLive = true
+        model.status = .listening
+        model.replyText = ""
+        if FlowSettings.assistantSpeaks { say("Słucham.") }
     }
 
     func stop() {
-        guard isRunning else { return }
+        guard isRunning || model.isActive else { return }
         runToken += 1
-        currentTask?.cancel()
+        idleWork?.cancel()
         transcribeChain?.cancel()
+        // Każde włączenie zaczyna świeżą rozmowę; proces Claude Code nie wisi w tle.
+        session.stop()
+        sessionModel = ""
         codex.cancel()
         speech.stop()
         listener.stop()
+        transcriber.unload()
         isRunning = false
+        isListening = false
+        turnInFlight = false
         stopAfterTurn = false
         model.isActive = false
         model.isLive = false
+        model.isHearing = false
+        model.audioLevel = 0
         model.status = .idle
         onRunningChanged?(false)
-        DebugLog.write("Live", "agent na żywo wyłączony")
+        DebugLog.write("Live", "agent wyłączony")
     }
 
-    func toggle() { isRunning ? stop() : start() }
+    func toggle() { isListening ? stop() : start() }
 
     /// Esc albo „stop”: przerwij turę, głos i Codexa, ale słuchaj dalej.
     func stopCurrent() {
         runToken += 1
-        currentTask?.cancel()
+        session.interrupt()
         codex.cancel()
         speech.stop()
+        turnInFlight = false
         model.status = .listening
+        scheduleIdleStop()
     }
 
     /// Dyktowanie skrótem przejmuje mikrofon.
@@ -129,10 +187,46 @@ final class LiveAgentController {
 
     var isBusyOrSpeaking: Bool { model.status.isBusy || speech.isSpeaking }
 
+    /// Skrót dyktowania wciśnięty przy otwartej karcie „na skrót”.
+    func pushToTalkBegan() {
+        idleWork?.cancel()
+        speech.stop()
+        model.isHearing = true
+        if !model.status.isBusy { model.status = .listening; model.userText = "…" }
+    }
+
+    func pushToTalkFinalizing() {
+        model.isHearing = false
+        if !model.status.isBusy { model.status = .thinking }
+    }
+
+    /// Dyktowanie skończone. Jeśli nic z niego nie trafiło do agenta (cisza,
+    /// stuknięcie), karta wraca do „słucham” zamiast wisieć na „myślę”.
+    func pushToTalkEnded() {
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { [weak self] in
+            guard let self, isRunning, !turnInFlight, model.status == .thinking else { return }
+            model.status = .listening
+            if model.userText == "…" { model.userText = "" }
+            scheduleIdleStop()
+        }
+    }
+
+    private func scheduleIdleStop() {
+        idleWork?.cancel()
+        guard isRunning, !isListening else { return }
+        let work = DispatchWorkItem { [weak self] in
+            guard let self, !isListening, !turnInFlight, !speech.isSpeaking else { return }
+            stop()
+        }
+        idleWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + Self.pushToTalkIdleSeconds, execute: work)
+    }
+
     // MARK: - Nasłuch
 
     private func speechStarted() {
         heardWhileSpeaking = speech.isSpeaking
+        model.isHearing = true
         // Wojtek mówi — agent milknie od razu, jak człowiek w rozmowie.
         if speech.isSpeaking {
             DebugLog.write("Live", "mowa w trakcie odpowiedzi — przerywam głos")
@@ -141,34 +235,28 @@ final class LiveAgentController {
         if !model.status.isBusy { model.status = .listening; model.userText = "…" }
     }
 
-    private func restoreIdleStatus() {
+    private func hearingEnded() {
+        model.isHearing = false
         if model.userText == "…" { model.userText = "" }
     }
 
     private func utteranceCaptured(_ audio: [Float]) {
+        model.isHearing = false
         let echoSuspect = heardWhileSpeaking || Date().timeIntervalSince(lastSpeechEnd) < 1.2
         heardWhileSpeaking = false
         let previous = transcribeChain
         let transcriber = transcriber
-        let keywords = Self.keywords()
+        let prompt = Self.whisperPrompt()
         transcribeChain = Task { [weak self] in
             let started = Date()
-            let text: String
-            do {
-                text = try await transcriber.transcribe(samples: audio, languages: FlowSettings.transcriptionLanguages(),
-                                                         keywords: keywords, prompt: Self.transcriptionPrompt, timeout: 10)
-            } catch {
-                DebugLog.write("Live", "transkrypcja nie powiodła się: \(error.localizedDescription)")
-                text = ""
-            }
-            // Kolejność wypowiedzi zostaje zachowana, choć żądania lecą równolegle.
+            let text = await transcriber.transcribe(audio, prompt: prompt)
             await previous?.value
             guard let self, isRunning, !Task.isCancelled else { return }
             DebugLog.write("Live", String(format: "usłyszane (%.1f s audio, %.2f s): „%@”",
                                           Double(audio.count) / 16_000, Date().timeIntervalSince(started), text))
             if echoSuspect, Self.isEcho(text, spoken: spokenLog) {
                 DebugLog.write("Live", "odrzucone jako echo własnej odpowiedzi")
-                restoreIdleStatus()
+                hearingEnded()
                 return
             }
             handleCommand(text)
@@ -181,7 +269,7 @@ final class LiveAgentController {
     func handleCommand(_ raw: String) {
         let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard isRunning else { return }
-        guard text.count > 1 else { restoreIdleStatus(); return }
+        guard text.count > 1 else { hearingEnded(); return }
         if Self.isStopListeningPhrase(text) {
             stop()
             return
@@ -191,84 +279,37 @@ final class LiveAgentController {
             model.userText = text
             return
         }
+        do { try ensureBrain() } catch {
+            model.status = .failed("Claude Code niedostępny")
+            model.replyText = error.localizedDescription
+            return
+        }
+        idleWork?.cancel()
         runToken += 1
-        let token = runToken
-        currentTask?.cancel()
         speech.stop()
         model.userText = text
         model.replyText = ""
         model.executor = Self.modelLabel(FlowSettings.liveFastModel)
         model.status = .thinking
         turnStarted = Date()
+        currentRequest = text
         utterances.append(text)
         if utterances.count > 8 { utterances.removeFirst(utterances.count - 8) }
-        currentTask = Task { [weak self] in await self?.turn(text, token: token) }
-    }
-
-    private func turn(_ text: String, token: Int) async {
         var content = text
         if !notes.isEmpty {
             content = notes.joined(separator: "\n") + "\n\n" + content
             notes.removeAll()
         }
         if let app = NSWorkspace.shared.frontmostApplication?.localizedName { content += "\n[Na pierwszym planie: \(app)]" }
-        appendUser(content)
-        trimHistory()
-        let tools = Self.toolDefinitions + LocalActions.toolDefinitions
-            + [["type": "web_search_20260209", "name": "web_search", "max_uses": 3]]
-        var endTurn = false
-        for _ in 0..<18 {
-            guard token == runToken, !Task.isCancelled else { return }
-            do {
-                let response = try await client.stream(
-                    model: FlowSettings.liveFastModel, system: Self.systemPrompt(), messages: messages,
-                    maxTokens: 2_000, effort: "low", tools: tools, timeout: 60
-                ) { [weak self] event in self?.handleStream(event, token: token) }
-                guard token == runToken, !Task.isCancelled else { return }
-                messages.append(["role": "assistant", "content": response.content])
-                if response.stopReason == "pause_turn" { continue }
-                let uses = response.toolUses
-                guard response.stopReason == "tool_use", !uses.isEmpty else { break }
-                var results: [AnthropicClient.Block] = []
-                for use in uses {
-                    guard token == runToken, !Task.isCancelled else {
-                        results.append(["type": "tool_result", "tool_use_id": use.id, "content": "Przerwano.", "is_error": true])
-                        continue
-                    }
-                    let outcome = await runTool(use.name, input: use.input, token: token)
-                    results.append(["type": "tool_result", "tool_use_id": use.id, "content": outcome.content, "is_error": outcome.isError])
-                    if ["ignore", "stop_listening", "start_skydive"].contains(use.name) { endTurn = true }
-                }
-                guard token == runToken else { return }
-                messages.append(["role": "user", "content": results])
-                if endTurn { break }
-                model.status = .thinking
-            } catch {
-                guard token == runToken, !Task.isCancelled else { return }
-                DebugLog.write("Live", "błąd tury: \(error.localizedDescription)")
-                model.status = .failed(String(error.localizedDescription.prefix(120)))
-                say("Coś poszło nie tak.")
-                return
-            }
-        }
-        guard token == runToken else { return }
-        if FlowSettings.assistantSpeaks { speech.finishInput() }
-        record(request: text)
-        DebugLog.write("Live", String(format: "tura zakończona po %.1f s", Date().timeIntervalSince(turnStarted)))
-        if stopAfterTurn {
-            stopAfterTurn = false
-            // Chwila na dokończenie ostatniego zdania, potem koniec nasłuchu.
-            try? await Task.sleep(nanoseconds: 1_500_000_000)
-            stop()
-            return
-        }
-        if !speech.isSpeaking, model.status.isBusy || model.status == .thinking { model.status = .listening }
+        turnInFlight = true
+        session.send(content)
     }
 
-    private func handleStream(_ event: AnthropicClient.StreamEvent, token: Int) {
-        guard token == runToken, isRunning else { return }
+    private func sessionEvent(_ event: ClaudeCodeSession.Event) {
+        guard isRunning else { return }
         switch event {
-        case .textDelta(let text):
+        case .text(let text):
+            if model.status != .speaking, !speech.isSpeaking { model.status = .thinking }
             model.replyText += text
             if FlowSettings.assistantSpeaks {
                 speech.enqueue(text)
@@ -276,7 +317,7 @@ final class LiveAgentController {
             }
         case .toolStarted(let name):
             switch name {
-            case "web_search": model.status = .searching
+            case "WebSearch", "web_search": model.status = .searching
             case "look_at_screen", "screenshot": model.status = .working("Patrzę na ekran")
             case "act": model.status = .working("Działam")
             case "think_deeper": model.status = .working("Myślę dokładniej")
@@ -286,32 +327,65 @@ final class LiveAgentController {
             if !model.replyText.isEmpty, !model.replyText.hasSuffix("\n") { model.replyText += "\n" }
             // Zdanie sprzed narzędzia („Już otwieram”) ma zabrzmieć od razu.
             if FlowSettings.assistantSpeaks { speech.finishInput() }
+        case .turnFinished(let interrupted, let error):
+            guard !interrupted else { return }
+            turnInFlight = false
+            if FlowSettings.assistantSpeaks { speech.finishInput() }
+            if let error {
+                DebugLog.write("Live", "tura zakończona błędem: \(error)")
+                model.status = .failed(String(error.prefix(120)))
+            } else if !speech.isSpeaking, model.status != .speaking {
+                model.status = .listening
+            }
+            record(request: currentRequest)
+            DebugLog.write("Live", String(format: "tura zakończona po %.1f s", Date().timeIntervalSince(turnStarted)))
+            if stopAfterTurn {
+                stopAfterTurn = false
+                DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in self?.stop() }
+                return
+            }
+            scheduleIdleStop()
+        case .exited(let reason):
+            DebugLog.write("Live", reason)
+            sessionModel = ""
+            if turnInFlight {
+                turnInFlight = false
+                model.status = .failed("Claude Code przerwał pracę")
+                model.replyText = reason
+            }
         }
     }
 
-    // MARK: - Narzędzia
+    // MARK: - Narzędzia (wołane przez Claude Code przez MCP)
 
-    private func runTool(_ name: String, input: [String: Any], token: Int) async -> (content: Any, isError: Bool) {
+    private func runTool(_ name: String, input: [String: Any]) async -> LocalMCPServer.ToolResult {
         DebugLog.write("Live", "narzędzie \(name) \(Self.compactJSON(input))")
+        guard isRunning else { return .text("Agent jest wyłączony.", isError: true) }
+        let token = runToken
         switch name {
         case "look_at_screen":
-            return (await snapshotText(), false)
+            model.status = .working("Patrzę na ekran")
+            return .text(await snapshotText())
         case "act":
             let actions = input["actions"] as? [[String: Any]] ?? []
-            guard !actions.isEmpty else { return ("Brak akcji.", true) }
+            guard !actions.isEmpty else { return .text("Brak akcji.", isError: true) }
+            model.status = .working("Działam")
             let log = await perform(actions, token: token)
             try? await Task.sleep(nanoseconds: 350_000_000)
-            return (log.joined(separator: "\n") + "\n\nEkran po akcjach:\n" + (await snapshotText()), false)
+            return .text(log.joined(separator: "\n") + "\n\nEkran po akcjach:\n" + (await snapshotText()))
         case "screenshot":
+            model.status = .working("Patrzę na ekran")
             do {
                 let shot = try await ScreenActions.screenshotFrontWindow()
                 let frame = shot.windowFrame
-                let note = String(format: "Zrzut okna. Okno zaczyna się w punkcie ekranu (%.0f, %.0f), obraz jest w skali %.2f. Punkt ekranu = (%.0f + x/%.2f, %.0f + y/%.2f) — tego używaj w click_at.",
+                let note = String(format: "Zrzut okna. Okno zaczyna się w punkcie ekranu (%.0f, %.0f), obraz jest w skali %.2f. Punkt ekranu = (%.0f + x/%.2f, %.0f + y/%.2f) — tego używaj w act (type: click, x, y).",
                                   frame.minX, frame.minY, shot.scale, frame.minX, shot.scale, frame.minY, shot.scale)
-                return ([["type": "text", "text": note],
-                         ["type": "image", "source": ["type": "base64", "media_type": "image/jpeg", "data": shot.jpegBase64]]], false)
+                return LocalMCPServer.ToolResult(content: [
+                    ["type": "text", "text": note],
+                    ["type": "image", "data": shot.jpegBase64, "mimeType": "image/jpeg"],
+                ], isError: false)
             } catch {
-                return ("Zrzut niedostępny: \(error.localizedDescription). Jeśli brakuje uprawnienia, Wojtek musi włączyć VoiceFlow w Ustawienia systemowe → Prywatność → Nagrywanie ekranu.", true)
+                return .text("Zrzut niedostępny: \(error.localizedDescription). Jeśli brakuje uprawnienia, Wojtek musi włączyć VoiceFlow w Ustawienia systemowe → Prywatność → Nagrywanie ekranu.", isError: true)
             }
         case "think_deeper":
             return await thinkDeeper(input)
@@ -321,17 +395,16 @@ final class LiveAgentController {
             return await handOffToSkydive()
         case "stop_listening":
             stopAfterTurn = true
-            return ("Nasłuch wyłączy się po tej odpowiedzi.", false)
+            return .text("Agent wyłączy się po tej odpowiedzi.")
         case "ignore":
             model.userText = ""
-            model.status = .listening
-            return ("Pominięto.", false)
+            return .text("Pominięto. Nic nie mów.")
         default:
             if LocalActions.toolNames.contains(name) {
                 let outcome = LocalActions.run(name, input: input)
-                return (outcome.result, outcome.isError)
+                return .text(outcome.result, isError: outcome.isError)
             }
-            return ("Nieznane narzędzie \(name).", true)
+            return .text("Nieznane narzędzie \(name).", isError: true)
         }
     }
 
@@ -420,36 +493,33 @@ final class LiveAgentController {
         return log
     }
 
-    private func thinkDeeper(_ input: [String: Any]) async -> (content: Any, isError: Bool) {
+    /// Trudne pytanie do mocniejszego modelu: jednorazowe `claude -p` na tej
+    /// samej subskrypcji, bez narzędzi.
+    private func thinkDeeper(_ input: [String: Any]) async -> LocalMCPServer.ToolResult {
         let question = input["question"] as? String ?? ""
         let level = input["level"] as? String
         let deepModel = level == "sonnet" ? "claude-sonnet-5-5" : level == "opus" ? "claude-opus-5-5" : FlowSettings.liveDeepModel
         model.executor = Self.modelLabel(deepModel)
         model.status = .working("\(Self.modelLabel(deepModel)) analizuje")
         let context = utterances.suffix(5).map { "- \($0)" }.joined(separator: "\n")
-        let system = """
-        Jesteś ekspertem, do którego szybki asystent głosowy Wojtka (Programo) przekazał trudniejsze pytanie. Odpowiedz po polsku, konkretnie i rzeczowo. \
-        Najpierw jedno-dwa zdania wniosku, potem uzasadnienie lub kroki. Bez wstępów.
-        """
-        do {
-            let response = try await client.complete(
-                model: deepModel, system: system,
-                messages: [["role": "user", "content": "Pytanie: \(question)\n\nOstatnie wypowiedzi Wojtka (kontekst):\n\(context)"]],
-                maxTokens: 4_000, effort: "medium", timeout: 120
-            )
-            let text = response.text.trimmingCharacters(in: .whitespacesAndNewlines)
-            model.executor = Self.modelLabel(FlowSettings.liveFastModel)
-            return (text.isEmpty ? "Model nie zwrócił odpowiedzi." : text, text.isEmpty)
-        } catch {
-            model.executor = Self.modelLabel(FlowSettings.liveFastModel)
-            return ("Analiza nie powiodła się: \(error.localizedDescription)", true)
+        let system = "Jesteś ekspertem, do którego szybki asystent głosowy Wojtka (Programo) przekazał trudniejsze pytanie. Odpowiedz po polsku, konkretnie. Najpierw jedno-dwa zdania wniosku, potem uzasadnienie lub kroki. Bez wstępów."
+        let prompt = "Pytanie: \(question)\n\nOstatnie wypowiedzi Wojtka (kontekst):\n\(context)"
+        let result = await ClaudeCodeSession.oneShot(model: deepModel, system: system, prompt: prompt, workingDirectory: Self.workspaceURL)
+        model.executor = Self.modelLabel(FlowSettings.liveFastModel)
+        switch result {
+        case .success(let text) where !text.isEmpty:
+            return .text(text)
+        case .success:
+            return .text("Model nie zwrócił odpowiedzi.", isError: true)
+        case .failure(let error):
+            return .text("Analiza nie powiodła się: \(error.localizedDescription)", isError: true)
         }
     }
 
     /// Codex dostaje wyłącznie słowa Wojtka (tak jak w asystencie) — nigdy
     /// treść ekranu ani odpowiedzi modelu, które mogły przyjść ze strony WWW.
-    private func startBackgroundTask(_ summary: String) -> (content: Any, isError: Bool) {
-        guard !codex.isRunning else { return ("Codex już pracuje nad poprzednim zadaniem.", true) }
+    private func startBackgroundTask(_ summary: String) -> LocalMCPServer.ToolResult {
+        guard !codex.isRunning else { return .text("Codex już pracuje nad poprzednim zadaniem.", isError: true) }
         let prompt = AssistantController.codexPrompt(commands: utterances,
                                                      appName: NSWorkspace.shared.frontmostApplication?.localizedName ?? "",
                                                      selection: nil)
@@ -467,7 +537,7 @@ final class LiveAgentController {
                 finishBackground(label: label, text: reason, failed: true)
             }
         }
-        return ("Zlecono Codexowi w tle. Wynik przyjdzie sam, gdy skończy.", false)
+        return .text("Zlecono Codexowi w tle. Wynik przyjdzie sam, gdy skończy.", isError: false)
     }
 
     private func finishBackground(label: String, text: String, failed: Bool) {
@@ -480,7 +550,7 @@ final class LiveAgentController {
         say((failed ? "Codex nie dał rady. " : "Codex skończył. ") + AssistantController.spokenSummary(text, failed: false))
     }
 
-    private func handOffToSkydive() async -> (content: Any, isError: Bool) {
+    private func handOffToSkydive() async -> LocalMCPServer.ToolResult {
         model.status = .working("Przełączam na Skydive")
         // Skydive sam słucha mikrofonu — VoiceFlow milknie, zanim go włączy.
         listener.setMuted(true)
@@ -492,13 +562,13 @@ final class LiveAgentController {
         case .started:
             stopAfterTurn = true
             model.replyText = "Skydive w ChatGPT przejął sterowanie. Agenta VoiceFlow włączysz z menu albo frazą „voice command, nasłuchuj”."
-            return ("Skydive uruchomiony, nasłuch VoiceFlow się wyłącza. Nic już nie mów.", false)
+            return .text("Skydive uruchomiony, nasłuch VoiceFlow się wyłącza. Nic już nie mów.", isError: false)
         case .appMissing:
             listener.setMuted(false)
-            return ("Na tym Macu nie ma aplikacji ChatGPT. Skydive działa tylko w niej.", true)
+            return .text("Na tym Macu nie ma aplikacji ChatGPT. Skydive działa tylko w niej.", isError: true)
         case .buttonMissing(let version):
             listener.setMuted(false)
-            return ("ChatGPT \(version) jest otwarty, ale nie ma w nim przycisku Skydive. Trzeba zaktualizować aplikację ChatGPT (Skydive wyszedł 14 grudnia 2026, wymaga planu Pro). Do tego czasu klikam sam.", true)
+            return .text("ChatGPT \(version) jest otwarty, ale nie ma w nim przycisku Skydive. Trzeba zaktualizować aplikację ChatGPT (Skydive wyszedł 14 grudnia 2026, wymaga planu Pro). Do tego czasu klikam sam.", isError: true)
         }
     }
 
@@ -519,54 +589,20 @@ final class LiveAgentController {
         listener.setAgentSpeaking(speaking)
         guard isRunning else { return }
         if speaking {
-            if !model.status.isBusy { model.status = .speaking }
+            if model.status == .thinking || model.status == .listening || model.status == .done { model.status = .speaking }
         } else {
             lastSpeechEnd = Date()
-            if model.status == .speaking { model.status = .listening }
+            if model.status == .speaking { model.status = turnInFlight ? .thinking : .listening }
+            scheduleIdleStop()
         }
     }
 
     // MARK: - Historia
 
-    /// Wiadomość użytkownika. Po turze zakończonej wynikiem narzędzia ostatnia
-    /// wiadomość już jest od użytkownika — dokładamy tekst do niej, żeby role
-    /// się przeplatały.
-    private func appendUser(_ text: String) {
-        repairHistory()
-        if let last = messages.last, last["role"] as? String == "user", var blocks = last["content"] as? [AnthropicClient.Block] {
-            blocks.append(["type": "text", "text": text])
-            messages[messages.count - 1] = ["role": "user", "content": blocks]
-        } else {
-            messages.append(["role": "user", "content": text])
-        }
-    }
-
-    /// Przerwana tura mogła zostawić `tool_use` bez wyniku — API by ją odrzuciło.
-    private func repairHistory() {
-        guard let last = messages.last, last["role"] as? String == "assistant",
-              let content = last["content"] as? [AnthropicClient.Block] else { return }
-        let pending = content.compactMap { $0["type"] as? String == "tool_use" ? $0["id"] as? String : nil }
-        guard !pending.isEmpty else { return }
-        messages.append(["role": "user", "content": pending.map {
-            ["type": "tool_result", "tool_use_id": $0, "content": "Przerwano.", "is_error": true] as AnthropicClient.Block
-        }])
-    }
-
-    /// Ostatnie ~30 wiadomości, zawsze od wiadomości użytkownika z samym tekstem.
-    /// Stare zrzuty i listy elementów to najwięcej tokenów, a do rozmowy niepotrzebne.
-    private func trimHistory() {
-        guard messages.count > 30 else { return }
-        var cut = messages.count - 30
-        while cut < messages.count {
-            if messages[cut]["role"] as? String == "user", messages[cut]["content"] is String { break }
-            cut += 1
-        }
-        if cut < messages.count { messages.removeFirst(cut) }
-    }
-
     private func record(request: String) {
         guard !FlowSettings.isSilentTestRun else { return }
-        let entry = AssistantTurn(request: request, reply: model.replyText, route: "live",
+        guard !request.isEmpty else { return }
+        let entry = AssistantTurn(request: request, reply: model.replyText, route: isListening ? "live" : "live-ptt",
                                   seconds: Date().timeIntervalSince(turnStarted))
         model.history.insert(entry, at: 0)
         AssistantController.appendHistory(entry)
@@ -588,12 +624,6 @@ final class LiveAgentController {
     }
 
     // MARK: - Czyste funkcje (testowane)
-
-    static let transcriptionPrompt = "Polecenia głosowe do asystenta, który steruje Makiem: otwórz Chrome, wyszukaj, kliknij, wpisz, zaloguj się, przewiń, Gmail, CRM, Codex, Claude."
-
-    static func keywords(_ defaults: UserDefaults = .standard) -> [String] {
-        (defaults.stringArray(forKey: "voiceflow.customVocabulary") ?? []) + CloudSpeechEngine.builtInKeywords + ["Skydive", "Chrome"]
-    }
 
     static func modelLabel(_ id: String) -> String {
         switch id {
@@ -661,29 +691,30 @@ final class LiveAgentController {
     static func systemPrompt(now: Date = Date()) -> String {
         let formatter = DateFormatter()
         formatter.locale = Locale(identifier: "pl_PL")
-        formatter.dateFormat = "EEEE, d MMMM yyyy, HH:mm"
+        formatter.dateFormat = "EEEE, d MMMM yyyy"
         return """
-        Jesteś agentem głosowym w aplikacji VoiceFlow na Macu Wojtka (Wojciech Płonka, Programo). Teraz jest \(formatter.string(from: now)), Poznań.
-        Tryb na żywo: mikrofon słucha cały czas, każda wypowiedź Wojtka trafia do Ciebie jako transkrypcja (mogą być drobne błędy rozpoznawania).
+        Jesteś agentem głosowym w aplikacji VoiceFlow na Macu Wojtka (Wojciech Płonka, Programo). Dziś jest \(formatter.string(from: now)), Poznań.
+        Każda wiadomość to wypowiedź Wojtka rozpoznana z mowy (mogą być drobne błędy rozpoznawania). Na końcu w nawiasie kwadratowym jest aplikacja na pierwszym planie.
 
         Jak rozmawiać:
-        - Twoje słowa są od razu czytane na głos. Mów po polsku, naturalnie i bardzo krótko: zwykle kilka słów, najwyżej dwa zdania. Bez markdownu, list, emoji i adresów URL.
-        - Przy zadaniu najpierw powiedz krótko, co robisz („Już otwieram.”), potem od razu wywołaj narzędzia. Po skończeniu potwierdź jednym zdaniem albo podaj wynik.
+        - Twój tekst jest od razu czytany na głos. Mów po polsku, naturalnie i bardzo krótko: zwykle kilka słów, najwyżej dwa zdania. Bez markdownu, list, emoji i adresów URL.
+        - Przy zadaniu najpierw powiedz krótko, co robisz („Już otwieram.”), potem od razu użyj narzędzi. Po skończeniu potwierdź jednym zdaniem albo podaj wynik.
         - Działaj od razu, bez pytania o potwierdzenie. Dopytaj tylko wtedy, gdy polecenie jest naprawdę niejednoznaczne.
-        - Jeśli wypowiedź nie jest skierowana do Ciebie (rozmowa z kimś innym, telewizor, urwany fragment, szum), wywołaj ignore i nic nie mów.
+        - Jeśli wypowiedź nie jest skierowana do Ciebie (rozmowa z kimś innym, telewizor, urwany fragment, szum), użyj narzędzia ignore i nic nie pisz.
 
-        Sterowanie Makiem:
-        - look_at_screen zwraca listę elementów okna na pierwszym planie: [numer] rola „etykieta” @x,y. act wykonuje kroki po kolei i zwraca świeżą listę — nie wołaj look_at_screen ponownie po act.
+        Sterowanie Makiem (narzędzia voiceflow):
+        - look_at_screen zwraca listę elementów okna na pierwszym planie: [numer] rola „etykieta” @x,y. act wykonuje kroki po kolei i zwraca świeżą listę — po act nie wołaj look_at_screen ponownie.
         - Łącz kroki w jednym act, np. [{type: click, id: 7}, {type: type, text: "...", submit: true}]. Numery bierz zawsze z najnowszej listy.
-        - Strony WWW: {type: focus_app, name: "Google Chrome"}, {type: keys, keys: "cmd+t"} albo "cmd+l", potem {type: type, text: "adres albo fraza", submit: true}, {type: wait, ms: 1200}. Nowa karta to cmd+t, wstecz cmd+[.
-        - Gdy na liście nie ma tego, czego szukasz, przewiń (scroll) albo użyj screenshot i kliknij w punkt (click_at przez type: click z x, y).
+        - Strony WWW: [{type: focus_app, name: "Google Chrome"}, {type: keys, keys: "cmd+t"}, {type: type, text: "adres albo fraza", submit: true}, {type: wait, ms: 1200}]. Pasek adresu to cmd+l, wstecz cmd+[.
+        - Gdy na liście nie ma tego, czego szukasz, przewiń (scroll) albo użyj screenshot i kliknij w punkt (type: click z x, y).
         - Logowanie: korzystaj z autouzupełniania przeglądarki i menedżera haseł. Wpisuj tylko dane, które Wojtek podał albo które są widoczne na ekranie; haseł nie zgaduj.
+        - Wynik zadania na ekranie (liczba, stan, komunikat) podawaj tylko wtedy, gdy widzisz go na świeżej liście po act. Jeśli go nie widać, sprawdź (screenshot) albo powiedz, że nie widzisz wyniku — nie zgaduj.
         - Proste rzeczy bez patrzenia na ekran: open_application, open_url, media_control, set_volume.
 
         Inne narzędzia:
-        - web_search: aktualne informacje (pogoda, wiadomości, ceny, godziny). Podaj konkret.
-        - think_deeper: trudne pytanie, analiza, plan, porównanie, decyzja, kod. level "sonnet" szybciej, "opus" najdokładniej. Potem streść wynik w jednym-dwóch zdaniach; pełny tekst zostaje na karcie.
-        - background_task: długie zadanie, które może iść w tle bez patrzenia (przekopanie poczty, porządki w plikach, raport). Wykonuje je Codex z pełnym dostępem; wynik przyjdzie później.
+        - WebSearch: aktualne informacje (pogoda, wiadomości, ceny, godziny). Podaj konkret.
+        - think_deeper: trudne pytanie, analiza, plan, porównanie, decyzja, kod. level "sonnet" szybciej, "opus" najdokładniej. Zanim go użyjesz, powiedz „Chwilę, przemyślę to.”. Potem streść wynik w jednym-dwóch zdaniach.
+        - background_task: długie zadanie, które może iść w tle bez patrzenia (przekopanie poczty, porządki w plikach, raport). Wykonuje je Codex z pełnym dostępem; wynik przyjdzie później w nawiasie kwadratowym.
         - start_skydive: gdy Wojtek prosi o Skydive (szybkie klikanie OpenAI w aplikacji ChatGPT). Potem nic już nie mów.
         - stop_listening: gdy Wojtek chce skończyć rozmowę albo wyłączyć nasłuch.
 
@@ -692,6 +723,23 @@ final class LiveAgentController {
         - Nie wysyłaj wiadomości ani maili, nie płać, nie kasuj i nie publikuj, jeśli Wojtek nie powiedział tego wprost w tej rozmowie. Gdy powiedział — zrób to.
         - Nie zamykaj okien i kart, których nie otworzyłeś. Gdy czegoś nie wiesz albo akcja nie wyszła, powiedz to wprost.
         """
+    }
+
+    /// Narzędzia w formacie MCP (`inputSchema`) — własne plus proste akcje systemowe.
+    static var mcpTools: [LocalMCPServer.Tool] {
+        (toolDefinitions + LocalActions.toolDefinitions).compactMap { definition in
+            guard let name = definition["name"] as? String, let description = definition["description"] as? String,
+                  let schema = definition["input_schema"] as? [String: Any] else { return nil }
+            return LocalMCPServer.Tool(name: name, description: description, inputSchema: schema)
+        }
+    }
+
+    /// Podpowiedź dla Whispera: słownik Wojtka i słowa poleceń, żeby nie
+    /// przekręcał nazw własnych i czasowników sterowania.
+    static func whisperPrompt(_ defaults: UserDefaults = .standard) -> String {
+        let vocabulary = (defaults.stringArray(forKey: "voiceflow.customVocabulary") ?? []).prefix(40)
+        let base = "Otwórz Chrome, kliknij, wpisz, wyszukaj, zaloguj się, przewiń, stop, przestań słuchać, Gmail, Skydive, Codex, Claude."
+        return ([base] + vocabulary).joined(separator: ", ")
     }
 
     static var toolDefinitions: [[String: Any]] {

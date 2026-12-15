@@ -19,6 +19,8 @@ enum FlowSettings {
         static let codexModel = "voiceflow.assistant.codexModel"
         static let codexEffort = "voiceflow.assistant.codexEffort"
         static let jevEnabled = "voiceflow.assistant.jevEnabled"
+        static let liveFastModel = "voiceflow.live.fastModel"
+        static let liveDeepModel = "voiceflow.live.deepModel"
     }
 
     static var defaults: UserDefaults { .standard }
@@ -68,6 +70,10 @@ enum FlowSettings {
 
     static var assistantEnabled: Bool { bool(Key.assistantEnabled, default: true) }
     static var assistantModel: String { string(Key.assistantModel, default: "claude-haiku-5-5") }
+    /// Agent na żywo: model do rozmowy i klikania (każda sekunda słychać).
+    static var liveFastModel: String { string(Key.liveFastModel, default: "claude-haiku-5-5") }
+    /// Agent na żywo: model, któremu szybki przekazuje trudne pytania (`think_deeper`).
+    static var liveDeepModel: String { string(Key.liveDeepModel, default: "claude-opus-5-5") }
     /// `VOICEFLOW_ASSISTANT_SILENT=1` — pomiar asystenta z testów bez dźwięku
     /// i bez zapisu do historii użytkownika.
     static var isSilentTestRun: Bool { ProcessInfo.processInfo.environment["VOICEFLOW_ASSISTANT_SILENT"] == "1" }

@@ -42,6 +42,12 @@ final class AssistantModel: ObservableObject {
     @Published var replyText = ""
     @Published var executor: String?
     @Published var history: [AssistantTurn] = []
+    /// Karta należy do agenta na żywo (nasłuch ciągły), nie do rozmowy na skrót.
+    @Published var isLive = false
+    /// Tryb na żywo: poziom mikrofonu 0…1 (RMS, wygładzony) do wskaźnika na karcie.
+    @Published var audioLevel: Float = 0
+    /// Tryb na żywo: detektor słyszy teraz mowę Wojtka.
+    @Published var isHearing = false
 }
 
 /// Jedna wymiana w historii asystenta (zapisywana do `assistant.jsonl`).
@@ -96,11 +102,13 @@ final class AssistantController {
     static let conversationIdleSeconds: TimeInterval = 90
     static let workspaceURL = FileManager.default.homeDirectoryForCurrentUser
         .appendingPathComponent("Library/Application Support/VoiceFlow/agent-workspace", isDirectory: true)
-    private static let historyURL = FileManager.default.homeDirectoryForCurrentUser
+    static let historyURL = FileManager.default.homeDirectoryForCurrentUser
         .appendingPathComponent("Library/Application Support/VoiceFlow/assistant.jsonl")
 
     /// Pill pokazuje/chowa kartę asystenta.
     var onActiveChanged: ((Bool) -> Void)?
+    /// „voice command, nasłuchuj” — włącza agenta na żywo (`LiveAgentController`).
+    var onLiveModeRequested: (() -> Void)?
 
     var isConversationActive: Bool { model.isActive }
 
@@ -137,6 +145,11 @@ final class AssistantController {
         let command = rawCommand.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !command.isEmpty else { open(); return }
         if Self.isClosingPhrase(command) { close(); return }
+        if let onLiveModeRequested, LiveAgentController.isStartPhrase(command) {
+            close()
+            onLiveModeRequested()
+            return
+        }
         // Zaznaczenie czytamy TERAZ, zanim pill albo cokolwiek zmieni fokus.
         let selection = SelectionReader.selectedText()
         let appName = NSWorkspace.shared.frontmostApplication?.localizedName ?? ""
@@ -496,11 +509,16 @@ final class AssistantController {
                                  seconds: Date().timeIntervalSince(turnStarted))
         model.history.insert(turn, at: 0)
         if model.history.count > 200 { model.history.removeLast(model.history.count - 200) }
+        Self.appendHistory(turn)
+    }
+
+    /// Dopisuje wymianę do `assistant.jsonl` (asystent i agent na żywo).
+    static func appendHistory(_ turn: AssistantTurn) {
         let encoder = JSONEncoder()
         encoder.dateEncodingStrategy = .iso8601
         guard var line = try? encoder.encode(turn) else { return }
         line.append(0x0A)
-        let url = Self.historyURL
+        let url = historyURL
         if let handle = try? FileHandle(forWritingTo: url) {
             handle.seekToEndOfFile()
             handle.write(line)

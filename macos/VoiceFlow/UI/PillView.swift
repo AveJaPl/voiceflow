@@ -309,7 +309,8 @@ private struct AssistantCard: View {
     }
 
     private var placeholder: String {
-        assistant.status == .listening ? "Mów. Puść skrót, gdy skończysz." : "…"
+        guard assistant.status == .listening else { return "…" }
+        return assistant.isLive ? "Słucham na żywo. Mów normalnie, „przestań słuchać” kończy." : "Mów. Puść skrót, gdy skończysz."
     }
 
     private var header: some View {

@@ -19,6 +19,8 @@ struct FlowSettingsSections: View {
     @AppStorage(FlowSettings.Key.codexEffort) private var codexEffort = "low"
     @AppStorage(FlowSettings.Key.jevEnabled) private var jevEnabled = true
     @AppStorage(FlowSettings.Key.assistantHotkeyKeyCode) private var assistantHotkey = 0
+    @AppStorage(FlowSettings.Key.liveFastModel) private var liveFastModel = "claude-haiku-5-5"
+    @AppStorage(FlowSettings.Key.liveDeepModel) private var liveDeepModel = "claude-opus-5-5"
     @State private var voices: [(id: String, name: String)] = []
 
     var body: some View {
@@ -89,6 +91,24 @@ struct FlowSettingsSections: View {
                 selection: $codexEffort
             )
             VFHint("Codex pracuje w ~/Library/Application Support/VoiceFlow/agent-workspace i ma polecenie, żeby nie wysyłać, nie płacić i nie kasować bez wyraźnej prośby. Postęp widać w karcie asystenta; Esc przerywa.")
+        }
+
+        VFSection(title: "Agent na żywo", subtitle: "Słucha cały czas, odpowiada głosem i sam klika na Macu. Menu → Agent na żywo (⌘L) albo „voice command, nasłuchuj”.") {
+            VFChoiceList(
+                options: [
+                    (value: "claude-haiku-5-5", label: "Rozmowa i klikanie: Claude Haiku 5.5 — najszybciej (zalecane)"),
+                    (value: "claude-sonnet-5-5", label: "Rozmowa i klikanie: Claude Sonnet 5.5 — pewniej, wolniej"),
+                ],
+                selection: $liveFastModel
+            )
+            VFChoiceList(
+                options: [
+                    (value: "claude-opus-5-5", label: "Trudne pytania: Claude Opus 5.5 (zalecane)"),
+                    (value: "claude-sonnet-5-5", label: "Trudne pytania: Claude Sonnet 5.5 — szybciej"),
+                ],
+                selection: $liveDeepModel
+            )
+            VFHint("Agent czyta okno przez Dostępność i podświetla to, w co klika. Mów normalnie; gdy zaczniesz mówić, agent milknie. „Stop” albo Esc przerywa akcję, „przestań słuchać” wyłącza nasłuch. Długie zadania oddaje Codexowi w tle, a na prośbę „włącz Skydive” przełącza na Skydive w aplikacji ChatGPT (wymaga najnowszej wersji ChatGPT i planu Pro). Audio wypowiedzi idzie do transkrypcji OpenAI, a tekst i lista elementów ekranu do Claude.")
         }
 
         VFSection(title: "Głos asystenta") {

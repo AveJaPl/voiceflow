@@ -46,6 +46,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// Osobny skrót asystenta (opcjonalny, `FlowSettings.assistantHotkeyKeyCode`).
     private var assistantHotkeyMonitor: HotkeyMonitor?
     private var assistantEscapeMonitor: Any?
+    /// Agent na żywo: ciągły nasłuch, sterowanie Makiem — patrz `LiveAgentController`.
+    private let live = LiveAgentController()
+    private let liveItem = NSMenuItem(title: "Agent na żywo", action: #selector(toggleLive), keyEquivalent: "l")
+    private var liveEscapeMonitor: Any?
     private var pillHideWorkItem: DispatchWorkItem?
     private let settingsModel = SettingsModel()
     private var settingsWindow: NSWindow?
@@ -104,6 +108,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         requestAccessibilityPermissionIfNeeded()
         setupSessionController()
         setupAssistant()
+        setupLive()
         setupHotkey()
         setupAssistantHotkey()
         importPairingTokenIfNeeded()
@@ -130,6 +135,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         accountSync.start(settings: settingsModel)
 
         setupAmbientListening()
+        runLiveTextCommandIfRequested()
 
         uiModel.stateTitle = "Przygotowuję model…"
         uiModel.stateDetail = "Pierwsze uruchomienie pobiera wybrany model. Możesz zmienić go w Ustawieniach."
@@ -247,6 +253,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let assistantItem = NSMenuItem(title: "Rozmowa z asystentem", action: #selector(openAssistant), keyEquivalent: "a")
         assistantItem.target = self
         menu.addItem(assistantItem)
+        liveItem.target = self
+        menu.addItem(liveItem)
         let settingsItem = NSMenuItem(title: "Ustawienia…", action: #selector(showSettings), keyEquivalent: ",")
         settingsItem.target = self
         menu.addItem(settingsItem)
@@ -332,6 +340,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     @objc private func openAssistant() {
+        if live.isRunning { live.stop() }
         assistant.open()
     }
 
@@ -392,6 +401,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 // milczy, żeby nie liczyć tego samego audio dwa razy i nie
                 // złapać komendy w środku promptu.
                 self?.ambient.setMuted(state != .idle && state != .done)
+                self?.live.setDictationActive(state != .idle && state != .done)
                 self?.updateIcon(for: state)
                 self?.updatePill(for: state)
                 self?.updateEscapeMonitor(for: state)
@@ -538,7 +548,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func setupAssistant() {
         pillController.model.assistant = assistant.model
         sessionController?.onAssistantCommand = { [weak self] command in
-            self?.assistant.handle(command)
+            guard let self else { return }
+            // W trybie na żywo „voice command …” ze skrótu idzie do agenta.
+            if live.isRunning { live.handleCommand(command) } else { assistant.handle(command) }
         }
         sessionController?.isAssistantConversationActive = { [weak self] in
             self?.assistant.isConversationActive ?? false
@@ -560,10 +572,79 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
         }
         NotificationCenter.default.addObserver(forName: .assistantCloseRequested, object: nil, queue: .main) { [weak self] _ in
-            Task { @MainActor in self?.assistant.close() }
+            Task { @MainActor in
+                guard let self else { return }
+                if self.live.model.isActive { self.live.stop() } else { self.assistant.close() }
+            }
         }
         NotificationCenter.default.addObserver(forName: .assistantStopRequested, object: nil, queue: .main) { [weak self] _ in
-            Task { @MainActor in self?.assistant.stopCurrent() }
+            Task { @MainActor in
+                guard let self else { return }
+                if self.live.isRunning { self.live.stopCurrent() } else { self.assistant.stopCurrent() }
+            }
+        }
+    }
+
+    // MARK: - Agent na żywo
+
+    private func setupLive() {
+        assistant.onLiveModeRequested = { [weak self] in self?.live.start() }
+        live.onRunningChanged = { [weak self] active in
+            guard let self else { return }
+            liveItem.title = live.isRunning ? "Wyłącz agenta na żywo" : "Agent na żywo"
+            pillHideWorkItem?.cancel()
+            if active {
+                if assistant.isConversationActive { assistant.close() }
+                pillController.model.assistant = live.model
+                pillController.model.phase = .assistant
+                pillController.show()
+                installLiveEscapeMonitor()
+            } else {
+                removeLiveEscapeMonitor()
+                pillController.model.assistant = assistant.model
+                let dictating = sessionController.map { $0.state == .listening || $0.state == .arming } ?? false
+                if !dictating, !assistant.isConversationActive {
+                    pillController.hide()
+                    pillController.model.phase = .idle
+                }
+            }
+        }
+    }
+
+    @objc private func toggleLive() {
+        live.toggle()
+    }
+
+    /// Escape przerywa to, co agent robi albo mówi. Nasłuchu nie wyłącza —
+    /// Esc pada w aplikacjach co chwilę. Klawisze wysłane przez samego agenta
+    /// (`act` z „escape”) też tu trafiają, więc w trakcie akcji je pomijamy.
+    private func installLiveEscapeMonitor() {
+        guard liveEscapeMonitor == nil else { return }
+        liveEscapeMonitor = NSEvent.addGlobalMonitorForEvents(matching: .keyDown) { [weak self] event in
+            guard event.keyCode == 53 else { return }
+            DispatchQueue.main.async {
+                guard let self, !self.live.isActing, self.sessionController?.state != .listening, self.live.isBusyOrSpeaking else { return }
+                self.live.stopCurrent()
+            }
+        }
+    }
+
+    private func removeLiveEscapeMonitor() {
+        if let liveEscapeMonitor { NSEvent.removeMonitor(liveEscapeMonitor) }
+        liveEscapeMonitor = nil
+    }
+
+    /// `VoiceFlow --live-text "otwórz TextEdit i napisz test"` — jedno polecenie
+    /// dla agenta bez mikrofonu (sprawdzenie na żywo bez mówienia).
+    /// `--live-listen` dodatkowo włącza nasłuch.
+    private func runLiveTextCommandIfRequested() {
+        let arguments = CommandLine.arguments
+        guard let index = arguments.firstIndex(of: "--live-text"), arguments.indices.contains(index + 1) else { return }
+        let text = arguments[index + 1]
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in
+            guard let self else { return }
+            live.start(listen: arguments.contains("--live-listen"))
+            live.handleCommand(text)
         }
     }
 
@@ -843,6 +924,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func hidePill() {
+        // Karta agenta na żywo wraca po każdym dyktowaniu, zamiast znikać.
+        if live.model.isActive {
+            pillController.model.liveText = ""
+            pillController.model.resultText = ""
+            pillController.model.phase = .assistant
+            pillController.show()
+            return
+        }
         pillController.hide()
         pillController.model.phase = .idle
         pillController.model.liveText = ""

@@ -16,6 +16,7 @@ final class PillViewModel: ObservableObject {
     @Published var armTrigger: Int = 0
     /// Lay out text at its final width even while the panel is expanding.
     @Published var transcriptWidth: CGFloat = 420
+    @Published var transcriptOverflows = false
     /// Wbudowany mikrofon zamiast słuchawek — mała etykieta w kapsule.
     @Published var microphoneNote: String?
     /// Karta asystenta (nil = zwykłe dyktowanie).
@@ -61,17 +62,67 @@ struct PillView: View {
 
 // MARK: - Kapsuła dyktowania
 
+/// Reveal only the new tail of a hypothesis. A correction updates the
+/// existing line in place, even when it changes the length of a word.
+struct PillTyping {
+    private let start: Int
+    let end: Int
+
+    init(displayed: String, target: String) {
+        end = target.count
+        let previous = displayed.count
+        let corrected = !target.hasPrefix(displayed)
+        let sameEnding = corrected && target.hasSuffix(displayed.suffix(8))
+        // Jump ahead on a large update instead of building a playback queue.
+        start = sameEnding ? end : min(end, max(previous + 1, end - 18))
+    }
+
+    func visibleCount(after elapsed: TimeInterval) -> Int {
+        let duration = min(0.18, Double(end - start) * 0.018)
+        guard elapsed < duration else { return end }
+        return start + Int(Double(end - start) * max(0, elapsed) / duration)
+    }
+}
+
 struct PillTranscript: View {
     let text: String
     let width: CGFloat
+    var typing = false
+    @State private var displayed = ""
+
+    // Reserve room for the entire word from the first frame. Its letters
+    // then appear on the right line without jumping as the word grows.
+    private var line: Text {
+        guard typing, displayed != text else { return Text(verbatim: text) }
+        let split = text.index(text.startIndex, offsetBy: displayed.count, limitedBy: text.endIndex) ?? text.endIndex
+        let visible = Text(verbatim: String(text[..<split]))
+        let pending = Text(verbatim: String(text[split...])).foregroundColor(.clear)
+        return Text("\(visible)\(pending)")
+    }
 
     var body: some View {
-        Text(verbatim: text)
+        line
             .font(.system(size: 14, weight: .medium))
             .lineSpacing(3)
             .multilineTextAlignment(.leading)
             .frame(width: width, alignment: .leading)
             .fixedSize(horizontal: false, vertical: true)
+            .accessibilityLabel(Text(verbatim: text))
+            .task(id: typing ? text : nil) {
+                guard typing else { return }
+                let plan = PillTyping(displayed: displayed, target: text)
+                let start = CACurrentMediaTime()
+                while !Task.isCancelled {
+                    let count = plan.visibleCount(after: CACurrentMediaTime() - start)
+                    if count == plan.end {
+                        displayed = text
+                        return
+                    }
+                    displayed = String(text.prefix(count))
+                    do { try await Task.sleep(for: .milliseconds(16)) }
+                    catch { return }
+                }
+            }
     }
 }
 
@@ -82,6 +133,39 @@ private struct DictationCapsule: View {
 
     private var hasTranscript: Bool {
         !model.liveText.isEmpty && (model.phase == .transcribing || model.phase == .finalizing)
+    }
+
+    @ViewBuilder private var transcriptArea: some View {
+        let transcript = PillTranscript(text: model.liveText, width: model.transcriptWidth,
+                                        typing: model.phase == .transcribing && !reduceMotion)
+            .contentTransition(.identity)
+            .overlay(PillDragArea().accessibilityHidden(true))
+
+        if model.transcriptOverflows {
+            ScrollView(.vertical) { transcript }
+                .scrollIndicators(.never)
+                .defaultScrollAnchor(.bottomLeading)
+                .onScrollGeometryChange(for: Bool.self) { $0.contentOffset.y > 1 } action: { _, scrolled in
+                    hasEarlierLines = scrolled
+                }
+                .mask {
+                    VStack(spacing: 0) {
+                        if hasEarlierLines {
+                            LinearGradient(colors: [.clear, .white], startPoint: .top, endPoint: .bottom)
+                                .frame(height: 14)
+                        }
+                        Rectangle()
+                    }
+                }
+                .padding(.vertical, 11)
+        } else {
+            // Keep the first line still while the panel opens below it.
+            GeometryReader { _ in
+                transcript
+                    .frame(minHeight: 22)
+                    .padding(.top, 11)
+            }
+        }
     }
 
     var body: some View {
@@ -109,40 +193,17 @@ private struct DictationCapsule: View {
                             .accessibilityLabel("Nagrywanie")
                     }
                     if hasTranscript {
-                        ScrollView(.vertical) {
-                            PillTranscript(text: model.liveText, width: model.transcriptWidth)
-                                .contentTransition(.identity)
-                                .overlay(PillDragArea().accessibilityHidden(true))
-                        }
-                        .defaultScrollAnchor(.bottomLeading)
-                        .defaultScrollAnchor(.leading, for: .alignment)
-                        .environment(\.colorScheme, .dark)
-                        .onScrollGeometryChange(for: Bool.self) { geometry in
-                            geometry.contentOffset.y > 1
-                        } action: { _, scrolled in
-                            hasEarlierLines = scrolled
-                        }
-                        .mask {
-                            VStack(spacing: 0) {
-                                if hasEarlierLines {
-                                    LinearGradient(colors: [.clear, .white], startPoint: .top, endPoint: .bottom)
-                                        .frame(height: 14)
-                                }
-                                Rectangle()
-                            }
-                        }
-                        // Reveal the next words from the leading edge without
-                        // shifting the meter or rewrapping the previous line.
-                        .frame(width: model.transcriptWidth)
-                        .frame(minWidth: 0, maxWidth: .infinity, minHeight: 0, maxHeight: .infinity, alignment: .leading)
-                        .clipped()
-                        .transition(.opacity)
+                        transcriptArea
+                            // Reveal new words without shifting the meter.
+                            .frame(width: model.transcriptWidth)
+                            .frame(minWidth: 0, maxWidth: .infinity, minHeight: 0, maxHeight: .infinity, alignment: .leading)
+                            .clipped()
+                            .transition(.opacity)
                     } else if model.phase == .finalizing {
                         Text("Wklejam…").font(.system(size: 13, weight: .medium)).fixedSize()
                     }
                 }
                 .padding(.horizontal, 16)
-                .padding(.vertical, hasTranscript ? 11 : 0)
                 .transition(.opacity)
             }
         }
@@ -152,7 +213,7 @@ private struct DictationCapsule: View {
         .overlay(shape.strokeBorder(PillStyle.stroke, lineWidth: 1))
         .overlay(alignment: .leading) {
             // Keep the entire compact pill draggable. In the expanded state the
-            // text has its own drag surface inside the scroll view for wheel input.
+            // text has its own drag surface so wheel input can still scroll it.
             PillDragArea().frame(width: hasTranscript ? 58 : nil).accessibilityHidden(true)
         }
         .animation(reduceMotion ? nil : .easeInOut(duration: 0.16), value: model.phase)

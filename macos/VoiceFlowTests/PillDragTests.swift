@@ -5,6 +5,27 @@ import XCTest
 
 @MainActor
 final class PillDragTests: XCTestCase {
+    func testTypingShowsFirstCharacterImmediatelyAndCatchesUp() {
+        let plan = PillTyping(displayed: "Dziś ", target: "Dziś działamy")
+        XCTAssertEqual(plan.visibleCount(after: 0), 6)
+        XCTAssertEqual(plan.visibleCount(after: 0.055), 9)
+        XCTAssertEqual(plan.visibleCount(after: 0.18), "Dziś działamy".count)
+        let long = String(repeating: "Ważne słowo. ", count: 100)
+        let burst = PillTyping(displayed: "", target: long)
+        XCTAssertGreaterThanOrEqual(burst.visibleCount(after: 0), long.count - 18)
+        XCTAssertEqual(burst.visibleCount(after: 0.18), long.count)
+    }
+
+    func testTypingRevisesAndShortensWithoutReplayingExistingWords() {
+        let target = "Spotkanie w poniedziałek o godzinie ósmej"
+        let correction = PillTyping(displayed: "Spotkanie w środę o godzinie ósmej", target: target)
+        XCTAssertEqual(correction.visibleCount(after: 0), target.count)
+        XCTAssertEqual(PillTyping(displayed: target, target: "Spotkanie").visibleCount(after: 0), 9)
+        let interrupted = PillTyping(displayed: "Dzień do", target: "Dzień dobry wszystkim")
+        XCTAssertEqual(interrupted.visibleCount(after: 0), 9)
+        XCTAssertEqual(PillTyping(displayed: "Żółć", target: "").visibleCount(after: 0), 0)
+    }
+
     func testTranscriptGrowsKeepsItsFrameDuringPasteAndResets() async throws {
         let suite = "VoiceFlow.PillTests." + UUID().uuidString
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
@@ -21,6 +42,7 @@ final class PillDragTests: XCTestCase {
         try await Task.sleep(for: .milliseconds(350))
         let first = panel.frame
         XCTAssertGreaterThan(first.width, compact.width)
+        XCTAssertFalse(model.transcriptOverflows)
 
         let paragraph = "We wtorek przejdziemy przez wszystkie uwagi od zespołu. "
         model.liveText += String(repeating: paragraph, count: 6) + "Koniec."
@@ -44,6 +66,7 @@ final class PillDragTests: XCTestCase {
         let visible = try XCTUnwrap(panel.screen?.visibleFrame)
         XCTAssertLessThanOrEqual(panel.frame.height, visible.height * 0.55 + 1)
         XCTAssertTrue(visible.contains(panel.frame))
+        XCTAssertTrue(model.transcriptOverflows)
         XCTAssertGreaterThan(panel.frame.height, expanded.height)
         model.phase = .inserted
         try await Task.sleep(for: .milliseconds(500))

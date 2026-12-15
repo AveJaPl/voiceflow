@@ -95,7 +95,10 @@ final class PillWindowController: NSObject {
             if model.transcriptWidth != width { model.transcriptWidth = width }
             measure.rootView = PillTranscript(text: model.liveText, width: width)
             let height = ceil(measure.fittingSize.height) + 2 * (4 + 11)
-            return NSSize(width: width + chrome, height: min(max(52, height), floor(screen.height * 0.55)))
+            let maxHeight = floor(screen.height * 0.55)
+            let overflows = height > maxHeight
+            if model.transcriptOverflows != overflows { model.transcriptOverflows = overflows }
+            return NSSize(width: width + chrome, height: min(max(52, height), maxHeight))
         case .inserted: return NSSize(width: 132, height: 44)
         case .result: return NSSize(width: 380, height: 176)
         case .error: return NSSize(width: 360, height: 92)
@@ -262,7 +265,7 @@ final class PillWindowController: NSObject {
         // Retarget from the current frame when a partial is revised mid-flight.
         let start = panel.frame
         let started = CACurrentMediaTime()
-        let duration = confirming ? 0.3 : 0.24
+        let duration = confirming ? 0.3 : 0.18
         let timer = Timer(timeInterval: 1.0 / 60, repeats: true) { [weak self] timer in
             guard let self else { timer.invalidate(); return }
             let elapsed = CACurrentMediaTime() - started

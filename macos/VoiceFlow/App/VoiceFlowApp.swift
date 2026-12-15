@@ -20,6 +20,8 @@ final class AppMain {
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate {
     private var statusItem: NSStatusItem?
+    private let dictateItem = NSMenuItem(title: "Rozpocznij dyktowanie", action: #selector(toggleDictation), keyEquivalent: "")
+    private let cancelItem = NSMenuItem(title: "Anuluj dyktowanie", action: #selector(cancelDictation), keyEquivalent: "")
     private var debugWindowController: RawDebugWindowController?
     private var sessionController: SessionController?
     /// Ten sam obiekt co `engine` w `SessionController`, trzymany osobno tylko
@@ -233,6 +235,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         item.button?.image?.isTemplate = true
 
         let menu = NSMenu()
+        dictateItem.target = self
+        cancelItem.target = self
+        cancelItem.isHidden = true
+        menu.addItem(dictateItem)
+        menu.addItem(cancelItem)
+        menu.addItem(.separator())
         let mainItem = NSMenuItem(title: "Otwórz voiceflow", action: #selector(showMainWindow), keyEquivalent: "o")
         mainItem.target = self
         menu.addItem(mainItem)
@@ -255,6 +263,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         item.menu = menu
 
         statusItem = item
+    }
+
+    @objc private func toggleDictation() {
+        guard let sessionController, let dictationLatch else { return }
+        switch sessionController.state {
+        case .idle, .done:
+            dictationLatch.reset()
+            if dictationLatch.toggleChord() == .begin { sessionController.beginUtterance() }
+        case .listening:
+            dictationLatch.reset()
+            finishUtteranceFromHotkey()
+        default:
+            break
+        }
+    }
+
+    @objc private func cancelDictation() {
+        guard sessionController?.state == .listening else { return }
+        dictationLatch?.reset()
+        sessionController?.cancelUtterance()
     }
 
     @objc private func showMainWindow() {
@@ -585,13 +613,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func setupHotkey() {
         let monitor = HotkeyMonitor(keyCode: settingsModel.mainHotkey.keyCode)
-        // Zmiana w Ustawieniach działa natychmiast — `monitor.keyCode` jest
-        // czytany na żywo w evencie (patrz komentarz w HotkeyMonitor.swift),
-        // więc wystarczy podmienić wartość, bez restartu tapa/aplikacji.
         settingsModel.$mainHotkey
             .dropFirst()
             .sink { [weak monitor] hotkey in
-                monitor?.keyCode = hotkey.keyCode
+                monitor?.configureMainKey(hotkey.keyCode)
                 DebugLog.write("App", "Skrót zmieniony na keyCode=\(hotkey.keyCode)")
             }
             .store(in: &settingsCancellables)
@@ -638,6 +663,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             if alert.runModal() == .alertFirstButtonReturn {
                 NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility")!)
             }
+        } else {
+            monitor.configureMainKey(settingsModel.mainHotkey.keyCode)
         }
         hotkeyMonitor = monitor
     }
@@ -686,10 +713,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 guard event.keyCode == 53 else { return } // Escape
                 DispatchQueue.main.async {
                     DebugLog.write("App", "Escape wykryty podczas dyktowania — anuluję")
-                    self?.sessionController?.cancelUtterance()
-                    // Sesja nie żyje — zatrzask nie może dalej „trzymać" i
-                    // traktować następnego stuknięcia jako końca dyktowania.
-                    self?.dictationLatch?.reset()
+                    self?.cancelDictation()
                 }
             }
         default:
@@ -836,6 +860,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func updateIcon(for state: SessionController.State) {
+        dictateItem.title = state == .listening ? "Zakończ dyktowanie" : "Rozpocznij dyktowanie"
+        dictateItem.isHidden = state == .arming || state == .finalizing
+        cancelItem.isHidden = state != .listening
         let symbolName: String
         switch state {
         case .idle, .done: symbolName = "mic"

@@ -11,7 +11,7 @@ implemented on macOS yet.
 
 | | |
 |---|---|
-| **Hold-to-talk** | Hold the selected shortcut to record and release to paste. With F5 selected, a quick double tap keeps the same recording open. Tap again to finish. |
+| **Hold-to-talk** | Hold the selected shortcut to record and release to paste. F5 uses a registered macOS shortcut with an event tap fallback if registration fails. A quick tap or double tap keeps the same recording open. Tap again to finish. The microphone menu also lets you start, finish or cancel dictation when keyboard shortcuts are unavailable. |
 | **Flow on Mac** | The default dictation engine runs Whisper locally, including vocabulary hints, live preview, punctuation and filler cleanup. A larger model finalizes successive sections in the background. The final paste includes all sections in order. |
 | **Flow in the cloud** | An optional engine sends audio to OpenAI. Optional Claude cleanup applies to this mode. If an OpenAI request fails, its audio is transcribed on the Mac. |
 | **Assistant** | Start a dictation with „voice command …” (or a dedicated hotkey, or the menu). Jev (TypeSafe) routes the request in ~0.3 s; Claude answers by voice (ElevenLabs, OpenAI TTS or system voice), searches the web, opens apps/URLs, controls media and volume, and hands computer tasks to Codex CLI (`codex exec`, your `~/.codex` config: computer use, Chrome, Gmail, CRM). The card stays open for follow-ups; „dzięki” or Esc ends it. With text selected, „voice command, przetłumacz to na angielski” replaces the selection. |

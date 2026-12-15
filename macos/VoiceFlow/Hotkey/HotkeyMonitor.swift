@@ -31,7 +31,38 @@ final class HotkeyMonitor {
     /// Klawisz, który uzbraja hold-to-talk. Czytany NA ŻYWO w `handle(...)`
     /// (nie kopiowany do lokalnej stałej przy `start()`), więc zmiana w locie
     /// (np. z Ustawień) działa bez restartu apki i bez zdejmowania tapa.
-    var keyCode: CGKeyCode
+    private(set) var keyCode: CGKeyCode
+    private var systemF5: SystemF5?
+    private var routedBySystem = false // accessed on the tap thread
+
+    /// Called on the main thread at startup and when the shortcut changes.
+    /// Keep a single source per key, even when macOS also forwards a raw event.
+    @MainActor func configureMainKey(_ code: CGKeyCode) {
+        systemF5 = nil
+        if code == 0x60 {
+            systemF5 = SystemF5 { [weak self] down, time in
+                self?.onTapThread { monitor in
+                    guard monitor.routedBySystem else { return }
+                    monitor.setDown(down, at: time)
+                }
+            }
+            DebugLog.write("Hotkey", systemF5 == nil ? "F5: event tap fallback" : "F5: system shortcut registered")
+        }
+        let registered = systemF5 != nil
+        onTapThread { monitor in
+            if monitor.keyCode != code && monitor.isDown { monitor.setDown(false) }
+            monitor.keyCode = code
+            monitor.routedBySystem = registered
+        }
+    }
+
+    private func onTapThread(_ work: @escaping (HotkeyMonitor) -> Void) {
+        guard let loop = tapRunLoop else { return }
+        CFRunLoopPerformBlock(loop, CFRunLoopMode.defaultMode.rawValue) { [weak self] in
+            if let self { work(self) }
+        }
+        CFRunLoopWakeUp(loop)
+    }
 
     var onPressed: ((TimeInterval) -> Void)?
     var onReleased: ((TimeInterval) -> Void)?
@@ -160,6 +191,8 @@ final class HotkeyMonitor {
     }
 
     func stop() {
+        systemF5 = nil
+        routedBySystem = false
         if let tap = eventTap {
             CGEvent.tapEnable(tap: tap, enable: false)
         }
@@ -207,7 +240,7 @@ final class HotkeyMonitor {
     private func handleFlagsChanged(_ event: CGEvent) {
         let eventKeyCode = event.getIntegerValueField(.keyboardEventKeycode)
         DebugLog.write("HotkeyRaw", "flagsChanged keyCode=\(eventKeyCode) flags=0x\(String(event.flags.rawValue, radix: 16)) (szukam keyCode=\(keyCode), isDown=\(isDown))")
-        guard eventKeyCode == Int64(keyCode) else { return }
+        guard !routedBySystem, eventKeyCode == Int64(keyCode) else { return }
         let mask = Self.deviceFlagMasks[keyCode] ?? 0
         let downNow: Bool
         if mask != 0 {
@@ -231,7 +264,7 @@ final class HotkeyMonitor {
             DispatchQueue.main.async { [weak self] in self?.onToggleChord?() }
             return
         }
-        guard eventKeyCode == Int64(keyCode) else { return }
+        guard !routedBySystem, eventKeyCode == Int64(keyCode) else { return }
         if down {
             // Leave shortcuts such as Shift+F5 to the foreground app and
             // allow Fn+F5 on keyboards with media keys enabled.
@@ -242,9 +275,8 @@ final class HotkeyMonitor {
         setDown(down)
     }
 
-    private func setDown(_ down: Bool) {
+    private func setDown(_ down: Bool, at now: TimeInterval = CACurrentMediaTime()) {
         guard down != isDown else { return }
-        let now = CACurrentMediaTime()
         // Filtr szumu TYLKO dla wciśnięcia. PUSZCZENIE musi przejść ZAWSZE.
         //
         // Bug wprowadzony przy naprawianiu samoistnego odpalania prawego ⌥
